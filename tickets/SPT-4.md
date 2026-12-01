@@ -2,6 +2,7 @@
 id: SPT-4
 title: "SPT-4 — Who a client is: the operator socket, joins on the WebSocket, view and steer, the author by transport"
 status: done
+prs: [https://github.com/immediately-run/acp-spotter/pull/5]
 depends_on: [SPT-2, SPT-3]
 description: "Authenticate every client: the operator socket by peer uid, the WebSocket by a signed join sent as the first frame, the local socket by uid; record each input's author from its transport; refuse a view client's inputs and every person's input on a view-only mux id."
 assignee: Claude
