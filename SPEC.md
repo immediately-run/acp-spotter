@@ -294,8 +294,9 @@ to run; it makes a session safe to share, as far as §12 says.
   configuration, new for every run; the server refuses a journal directory that already holds a
   segment. The chain is no signature: it lets a reader refuse a history that does not continue
   the one it holds, and check stored segments.
-- **R-SPT-19 (segments, budgets, failure).** `built` (SPT-6; draining is SPT-9's, and until
-  then failing closed ends the session at once) Records append to `<journal dir>/<NNNNNN>.jsonl`,
+- **R-SPT-19 (segments, budgets, failure).** `built` (SPT-6, SPT-9: failing closed ends the
+  session at once, every client closed and the keeper told to stop the agent; the server then stays
+  until the embedding drains it, which writes nothing more) Records append to `<journal dir>/<NNNNNN>.jsonl`,
   created exclusively at mode 0640, fsynced whenever a record is an input, resolves a permission
   request, carries a `stopReason`, or is `spotter.start`, `launch` or `spotter.end`. A segment
   rolls at 16 MiB; a segment once rolled is never written again. The journal holds an exclusive
