@@ -79,12 +79,7 @@ impl Launcher {
     }
 
     fn record(&self, kind: &str, pid: Option<i32>, m: Value) {
-        let by = By {
-            class: "local",
-            sub: "launch".to_string(),
-            conn: "launch".to_string(),
-            pid,
-        };
+        let by = By::launcher(pid);
         if let Err(err) = self.journal.record(kind, None, Some(&by), m, false) {
             tracing::error!(error = %err, "journal write failed");
         }
@@ -283,6 +278,7 @@ impl Launcher {
         )
         .await?;
         tracing::info!(pid, argv = ?parsed.argv, "launch accepted; waiting for its streams");
+        self.journal.set_launch(&launch_id);
         self.record(
             jkind::LAUNCH,
             Some(pid),
@@ -636,12 +632,7 @@ async fn write_control(mut write: OwnedWriteHalf, mut rx: mpsc::UnboundedReceive
 
 /// The keeper's reports: claims, recorded as such (SPEC R-SPT-5).
 async fn read_control(read: tokio::net::unix::OwnedReadHalf, journal: Journal, pid: i32) {
-    let by = By {
-        class: "local",
-        sub: "keeper".to_string(),
-        conn: "launch".to_string(),
-        pid: Some(pid),
-    };
+    let by = By::keeper(pid);
     let mut reader = BufReader::new(read);
     loop {
         match read_line(&mut reader, None).await {

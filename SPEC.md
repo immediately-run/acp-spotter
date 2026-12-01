@@ -262,9 +262,20 @@ to run; it makes a session safe to share, as far as §12 says.
   and replays are not recorded again. A joining client's replay is read from it: the session's
   `acp.out` notifications, the echoes and `_spotter/input`s, and the agent requests still pending
   that the client may answer. It replaces acp-mux's replay store and in-memory replay buffer.
-- **R-SPT-17 (the record).** `built` (SPT-6; `queue` with SPT-7) One JSON object per line, at most 1 MiB:
-  `{"v":1,"seq":n,"t":<RFC 3339>,"s":<session id or "-">,"k":<kind>,"by":<author or null>,"m":<message>,"h":<hex>}`.
-  `seq` counts from 1 with no gaps; `t` orders records for a reader and binds nothing. `acp.in` is
+- **R-SPT-17 (the record).** `built` (SPT-6, SPT-18; `queue` with SPT-7) One JSON object per line, at most 1 MiB:
+  `{"v":1,"seq":n,"t":<RFC 3339>,"s":<session id or "-">,"k":<kind>,"by":<author or null>,"from":<origin>,"m":<message>,"h":<hex>}`
+  (a reader takes the keys by name; the order on disk is not fixed). `seq` counts from 1 with no
+  gaps. `t` is when the server recorded the record, UTC to the millisecond
+  (`2026-12-01T09:30:00.123Z`); for the agent's output it is when the server forwarded it to
+  clients, at most 250 ms after the agent wrote it when masking held stream text back
+  (R-SPT-14). It orders records for a reader and binds nothing. **`from` is every record's
+  origin** (the owner, 2026-12-01), the server's own reading of the connection a message came on,
+  never what the message says of itself: `{"source":"agent","stream":"stdout"|"stderr","launch":<launch id>}`
+  for `acp.out` and `agent.stderr` (for a plain tool, R-SPT-21, `stdout` and `stderr` are the
+  tool's own streams); `{"source":"launcher","pid":n,"launch":<launch id>}` for `launch`, the pid
+  the kernel's; `{"source":"keeper","pid":n,"claimed":true}` for the keeper's reports, `pid` the
+  launch's; `{"source":"client"}` for a client's input, beside its `by`; and
+  `{"source":"spotter"}` for the server's own records and notes. `acp.in` is
   a message toward the agent and `acp.out` one from it. Kinds: `spotter.start` (versions, the
   configuration's digest, the nonce, the uids, whether the boundary holds), `spotter.end`,
   `launch`, `agent.stderr`, `agent.eof`, `agent.exit`, `acp.in`, `acp.out`, `conn.open`,
