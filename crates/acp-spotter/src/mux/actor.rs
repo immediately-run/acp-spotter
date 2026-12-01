@@ -37,8 +37,8 @@ const SESSION_BUSY_ERROR_CODE: i64 = -32001;
 /// (SPEC R-SPT-28; acp-mux answered `-32000`, which ACP uses for "authentication required").
 const METHOD_NOT_ROUTED_ERROR_CODE: i64 = -32601;
 const WS_CLOSE_AGENT_DEAD: u16 = 1011;
-/// The server is going away: the session was drained.
-const WS_CLOSE_DRAINED: u16 = 1001;
+/// The server is draining (SPEC R-SPT-28).
+const WS_CLOSE_DRAINED: u16 = 4503;
 const CANCEL_REQUEST_METHOD: &str = "$/cancel_request";
 /// Prompts that may wait behind the one in flight, per author and per session (SPEC R-SPT-13).
 const QUEUE_PER_AUTHOR: usize = 8;

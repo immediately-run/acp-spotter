@@ -38,6 +38,8 @@ pub const CLOSE_CODE_JOIN_EXPIRED: u16 = 4408;
 /// The largest frame a client may send (SPEC R-SPT-29), and the close for one that is larger.
 pub const CLIENT_FRAME_MAX: usize = 1024 * 1024;
 pub const CLOSE_CODE_TOO_BIG: u16 = 4413;
+/// Past a connection cap (SPEC R-SPT-28).
+pub const CLOSE_CODE_TOO_MANY: u16 = 4429;
 /// Past this the WebSocket layer itself refuses a message, so none is ever held whole.
 const WS_MESSAGE_MAX: usize = 16 * 1024 * 1024;
 /// Person connections at once, joined or still in their join window (SPEC R-SPT-29).
@@ -254,7 +256,7 @@ async fn handle_join(
     // A person's slot is taken before the join is read, so peers holding their join window
     // count too, and is held for the connection's life (SPEC R-SPT-29).
     let Some(_slot) = Slot::take(&joins.open, PERSON_CONNECTIONS_MAX) else {
-        close_with(&mut socket, CLOSE_CODE_TRY_AGAIN, "too many connections").await;
+        close_with(&mut socket, CLOSE_CODE_TOO_MANY, "too many connections").await;
         return;
     };
     if q.join.is_some() || q.token.is_some() {
@@ -534,23 +536,11 @@ async fn replay_from_journal(
     dir: &std::path::Path,
     upto: u64,
 ) -> anyhow::Result<()> {
-    use tokio::io::AsyncBufReadExt;
-    for seg in crate::replay::segments(dir)? {
-        let file = tokio::fs::File::open(&seg).await?;
-        let mut lines = tokio::io::BufReader::new(file).lines();
-        while let Some(line) = lines.next_line().await? {
-            let Ok(record) = serde_json::from_str::<serde_json::Value>(&line) else {
-                continue;
-            };
-            if record["seq"].as_u64().is_none_or(|seq| seq > upto) {
-                return Ok(());
-            }
-            for frame in crate::replay::frames_for(&record) {
-                ws_sink
-                    .send(Message::Text(frame.to_string().into()))
-                    .await?;
-            }
-        }
+    let mut reader = crate::replay::Reader::new(dir, upto)?;
+    while let Some(frame) = reader.next().await? {
+        ws_sink
+            .send(Message::Text(frame.to_string().into()))
+            .await?;
     }
     Ok(())
 }

@@ -48,6 +48,9 @@ pub struct Launcher {
     /// Connections open on each socket, for R-SPT-29's caps.
     operator_open: Arc<std::sync::atomic::AtomicUsize>,
     local_open: Arc<std::sync::atomic::AtomicUsize>,
+    /// Operator ACP clients open now, and the next one's number (SPT-16).
+    operator_clients: Arc<std::sync::atomic::AtomicUsize>,
+    operator_seq: std::sync::atomic::AtomicU64,
 }
 
 /// Operator connections at once (SPEC R-SPT-29). Requests on it are short; one slot of the four
@@ -96,6 +99,8 @@ impl Launcher {
             shutdown: tokio::sync::Notify::new(),
             operator_open: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             local_open: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            operator_clients: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            operator_seq: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -165,10 +170,21 @@ impl Launcher {
     async fn serve_operator(&self, stream: UnixStream) -> Result<()> {
         let (read, mut write) = stream.into_split();
         let mut reader = BufReader::new(read);
+        let mut first = true;
         loop {
             let Some(line) = read_line(&mut reader, None).await? else {
                 return Ok(());
             };
+            // A connection whose first message is not Spotter's own is an ACP client of the
+            // session, as the operator (SPEC R-SPT-27; [SPT-16](../../../tickets/SPT-16.md)).
+            if std::mem::take(&mut first) {
+                let method = serde_json::from_slice::<Value>(&line)
+                    .ok()
+                    .and_then(|v| v.get("method").and_then(Value::as_str).map(str::to_string));
+                if method.is_some_and(|m| !m.starts_with("_spotter/")) {
+                    return self.serve_operator_client(line, reader, write).await;
+                }
+            }
             let msg: Value = match serde_json::from_slice(&line) {
                 Ok(v) => v,
                 Err(_) => bail!("operator sent a line that is not JSON"),
@@ -222,6 +238,111 @@ impl Launcher {
             };
             write_line(&mut write, &reply).await?;
         }
+    }
+
+    /// The operator as an ACP client of the session (SPEC R-SPT-32's operator column): attached
+    /// like a person, labelled `operator#<n>`, its lines bounded as a person's frames are.
+    async fn serve_operator_client(
+        &self,
+        first: Vec<u8>,
+        mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
+        mut write: OwnedWriteHalf,
+    ) -> Result<()> {
+        let id = serde_json::from_slice::<Value>(&first)
+            .ok()
+            .and_then(|v| v.get("id").cloned())
+            .unwrap_or(Value::Null);
+        // One operator slot stays free for `drain` (SPEC R-SPT-29).
+        let Some(_slot) =
+            crate::server::Slot::take(&self.operator_clients, OPERATOR_CONNECTIONS_MAX - 1)
+        else {
+            let reply = wire::error(&id, wire::ERR_BUSY, "too many operator clients");
+            return write_line(&mut write, &reply).await;
+        };
+        let n = self
+            .operator_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let peer_id = format!("operator#{n}");
+        let authority = Arc::new(crate::authority::Authority {
+            class: crate::authority::AuthorClass::Operator,
+            sub: "operator".to_string(),
+            mode: crate::authority::Mode::Steer,
+            steer_modes: Arc::new(Vec::new()),
+            steer_config_options: Arc::new(Vec::new()),
+        });
+        let (out_tx, mut out_rx) = crate::subscriber::outbound_channel();
+        let subscriber = Subscriber::new(
+            peer_id.clone(),
+            Some("operator".to_string()),
+            Some("operator".to_string()),
+            false,
+            out_tx,
+        )
+        .with_authority(authority);
+        let handle = match self.registry.attach(&self.config.mux_id, subscriber).await {
+            Ok(h) => h,
+            Err(err) => {
+                let reply = wire::error(&id, wire::ERR_BUSY, &format!("no session: {err}"));
+                return write_line(&mut write, &reply).await;
+            }
+        };
+        tracing::info!(%peer_id, "operator client attached");
+        let writer = tokio::spawn(async move {
+            while let Some(msg) = out_rx.recv().await {
+                match msg {
+                    OutMsg::Frame(bytes) => {
+                        let Ok(text) = std::str::from_utf8(&bytes) else {
+                            continue;
+                        };
+                        if write_line(&mut write, text).await.is_err() {
+                            return;
+                        }
+                    }
+                    OutMsg::Replay { dir, upto } => {
+                        let Ok(mut journal) = crate::replay::Reader::new(&dir, upto) else {
+                            continue;
+                        };
+                        while let Ok(Some(frame)) = journal.next().await {
+                            if write_line(&mut write, &frame.to_string()).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    OutMsg::Close { .. } => return,
+                }
+            }
+        });
+        let mut line = Some(first);
+        loop {
+            let Some(bytes) = line.take() else {
+                match read_client_line(&mut reader).await {
+                    Ok(Some(next)) => {
+                        line = Some(next);
+                        continue;
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        tracing::warn!(%peer_id, error = %err, "operator client line refused; closing");
+                        break;
+                    }
+                }
+            };
+            let msg = MuxMsg::InboundFromSubscriber {
+                peer_id: peer_id.clone(),
+                bytes,
+            };
+            if handle.tx.send(msg).await.is_err() {
+                break;
+            }
+        }
+        let _ = handle
+            .tx
+            .send(MuxMsg::Detach {
+                peer_id: peer_id.clone(),
+            })
+            .await;
+        writer.abort();
+        Ok(())
     }
 
     /// Drain the session within `within` (SPEC R-SPT-23): the mux refuses new input, answers
@@ -803,6 +924,26 @@ async fn read_line<R: AsyncBufRead + Unpin>(
         buf.pop();
     } else {
         bail!("a line with no newline");
+    }
+    Ok(Some(buf))
+}
+
+/// One line from an ACP client on a socket, at most a client frame's bound (SPEC R-SPT-29).
+async fn read_client_line<R: AsyncBufRead + Unpin>(reader: &mut R) -> Result<Option<Vec<u8>>> {
+    let mut buf = Vec::new();
+    let max = crate::server::CLIENT_FRAME_MAX;
+    let n = (&mut *reader)
+        .take(max as u64 + 1)
+        .read_until(b'\n', &mut buf)
+        .await?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max {
+        bail!("a line over {max} bytes");
+    }
+    if buf.ends_with(b"\n") {
+        buf.pop();
     }
     Ok(Some(buf))
 }
