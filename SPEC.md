@@ -49,12 +49,12 @@ to run; it makes a session safe to share, as far as §12 says.
 
 ## 2. Process and privilege
 
-- **R-SPT-1 (the server starts no process).** `planned` In the launcher mode the server never
+- **R-SPT-1 (the server starts no process).** `built` (SPT-3) In the launcher mode the server never
   spawns, signals or ptraces a process. It attaches to the agent a launcher started (R-SPT-4).
   acp-mux's spawn mode (`--agent`, `--agent-cmd`, and `/acp/sessions`, which spawns an agent per
   request) is for local use only; the server refuses to start with it and the launcher mode
   together (R-SPT-26).
-- **R-SPT-2 (its own user, its own directories).** `planned` Where the configuration asks for the
+- **R-SPT-2 (its own user, its own directories).** `partly` (SPT-3: non-dumpable, the directory checks; `spotter.start` waits for the journal, SPT-6) Where the configuration asks for the
   boundary (`boundary = true`), the server runs as a user of its own (`spotter`) that no agent
   runs as: no sudo, no capabilities, no setuid helpers. It sets itself non-dumpable at start
   (`prctl(PR_SET_DUMPABLE, 0)`). Its runtime directory and journal directory are created by root
@@ -68,7 +68,8 @@ to run; it makes a session safe to share, as far as §12 says.
 ## 3. The agent side
 
 - **R-SPT-4 (the launcher).** `planned` `acp-spotter launch [--plain [--pty]] [--prompt-file
-  <path> | --prompt-stdin] -- <argv>` runs as the agent's user and:
+  <path> | --prompt-stdin] -- <argv>` runs as the agent's user and (`built` by SPT-3, except
+  `--plain` and `--pty`, SPT-8):
   1. opens a control connection to the local socket and sends `_spotter/launch` (R-SPT-27) with
      the argv, the cwd, the class-7 entries of its environment (R-SPT-5) and the prompt, if any.
      The server answers with a launch id (128 random bits) and the session id, or refuses:
@@ -92,19 +93,19 @@ to run; it makes a session safe to share, as far as §12 says.
   `launch` writes to its stdout, exiting with R-SPT-6's status. After that, the session accepts no
   `local` prompt (§5). So the only `local` input that can ever steer the session is the one the
   launching process supplied, on its own connection.
-- **R-SPT-5 (observed and claimed).** `planned` What the server observes: every byte on the
+- **R-SPT-5 (observed and claimed).** `partly` (SPT-3: the keeper sends only secret-named entries and reports its claims; the journal's kinds wait for SPT-6) What the server observes: every byte on the
   connections, every ACP message, each connection's open and close, and each peer's uid and pid.
   What the keeper tells it: argv, cwd, the agent's pid and exit status. The journal keeps them
   apart (`agent.eof`, observed; `agent.exit`, claimed). The keeper sends only the environment
   entries whose names R-SPT-14 marks secret, never the whole environment, and the server uses them
   only for the masking list and never records them.
-- **R-SPT-6 (prompting a session from the command line).** `planned` The foreground `launch`
+- **R-SPT-6 (prompting a session from the command line).** `built` (SPT-3, for `launch`) The foreground `launch`
   (R-SPT-4), and in later releases `acp-spotter prompt` for delegated sessions, exit with: the
   plain tool's own exit code when `_meta.spotter.exit` is present (R-SPT-21); otherwise 0 for
   `end_turn`, 3 for `refusal`, 4 for `max_tokens` or `max_turn_requests`, 130 for `cancelled`, and
   1 for an error. `acp-spotter prompt` is **withdrawn from 0.1**: with one session and the first
   prompt carried by the launch, nothing in 0.1 needs it.
-- **R-SPT-30 (the server's own `initialize`).** `planned` The server initializes the agent itself,
+- **R-SPT-30 (the server's own `initialize`).** `partly` (SPT-3: the server's own `initialize` and `session/new`, and the launch failing on either; answering clients' `initialize` with filtered capabilities waits for SPT-13) The server initializes the agent itself,
   once, with `protocolVersion: 1` and `clientCapabilities` advertising nothing it does not route:
   `fs` false, `terminal` false, no `elicitation`, no `subagents`. So the agent sends no update or
   request those capabilities gate. If the agent requires authentication (`session/new` answered
@@ -124,8 +125,9 @@ to run; it makes a session safe to share, as far as §12 says.
   | The **local socket**: a Unix socket, group `acp-ctl`, mode 0660 | a peer whose uid is the configured agent uid | `local`, with the peer's pid |
 
   In the launcher mode, `/debug/sessions` and `/acp/sessions` are off, the only mux id served is
-  the configured one, and a request naming another is closed before anything is allocated.
-  Today the WebSocket is the only transport and authenticates nobody (`built` as that).
+  the configured one, and a request naming another is closed before anything is allocated
+  (`built`, SPT-3, as are both Unix sockets and their uid checks). The WebSocket still
+  authenticates nobody until joins (SPT-4).
 - **R-SPT-8 (the author is the transport's).** `planned` An input's author is the author class and
   identity of the connection it arrived on. The server strips every `_meta.spotter` key, at every
   depth, from everything clients and the agent send, and adds its own. Prompts reach the agent
@@ -313,7 +315,7 @@ to run; it makes a session safe to share, as far as §12 says.
   `cancelled`, cancels the prompt in flight, drops waiting prompts, closes the agent's stdin, asks
   the keeper to stop the agent, writes `spotter.end` within the bound (default 5 seconds), releases
   its lock and exits. Ending what is still running after that is the embedding's (§11).
-- **R-SPT-24 (a session lives with its server).** `partly` A client leaving never stops the session;
+- **R-SPT-24 (a session lives with its server).** `partly` (SPT-3: no idle TTL in launcher mode) A client leaving never stops the session;
   in the launcher mode, the session ends at `drain`, at the agent's exit, or when the server exits.
   The server is never restarted into a session: the agent's stdio closes with it, and a new server
   refuses the old journal directory (R-SPT-18), so a restart is a new session with a new nonce.
@@ -328,7 +330,7 @@ to run; it makes a session safe to share, as far as §12 says.
   versions. Under v2, R-SPT-13's queue gives way to v2's own prompt lifecycle, in which an agent
   inserts or holds every prompt and returns its `messageId`, and the echo of R-SPT-8 gives way to
   the agent's own user message, matched to its author by `messageId`.
-- **R-SPT-31 (one session; children later).** `planned` (the owner, 2026-12-01) A server serves its configured mux
+- **R-SPT-31 (one session; children later).** `built` (SPT-3) (the owner, 2026-12-01) A server serves its configured mux
   id and one launch. Delegated sessions (children) are left out of 0.1: ACP v1's subagent sessions,
   stable since 2026-11-20 and opted into with `clientCapabilities.subagents`, are where they will
   be specified, and ACP says a client may not prompt or load a child, which differs from the Baton
@@ -337,20 +339,25 @@ to run; it makes a session safe to share, as far as §12 says.
 
 ## 11. Configuration, wire protocol, errors and bounds
 
-- **R-SPT-26 (the configuration).** `planned` One TOML file, named by `--config`, owned by root or
+- **R-SPT-26 (the configuration).** `built` (SPT-3; fields read by later tickets are parsed now) One TOML file, named by `--config`, owned by root or
   `spotter` and not writable by anyone else. It holds: `mode = "launcher"`, the mux id, the nonce,
   `issued_at`, the join public keys by `kid`, the operator uids, the agent uid, `boundary`, the
   runtime and journal directories, `view-only`, the masking list and patterns, the steerable modes
   and configuration options, `permission_wait_s` and the default answer, the caps, and the allowed
   `_`-extension notifications. The server refuses to start, before listening, when: the file's
-  ownership or mode is wrong; the agent uid is 0, or equals an operator uid or `spotter`'s; spawn
+  ownership or mode is wrong (owner root or the server; at most mode 0640, since the masking list is
+  secret); with `boundary = true`, the agent uid is 0, or equals an operator uid or `spotter`'s
+  (without the boundary, one user may run the server and the agent, as when a person shares their
+  own session); spawn
   mode, `/acp/sessions` or the debug broadcast flag is enabled beside the launcher mode; a mask
   literal is under 8 bytes; a directory fails R-SPT-2; or the nonce is not 32 bytes.
-- **R-SPT-27 (Spotter's own messages).** `planned` On the operator and local sockets, every
-  connection speaks newline-delimited JSON-RPC 2.0. Spotter's own methods are `_spotter/*` (ACP
-  reserves every name without `_`): `launch`, `hello`, `expect_launch` (opens the launch window
-  for one launch, until it is used or the operator closes it), `drain`, `stop`, `exit` (the keeper's
-  report), `queued`, `input`, `request_resolved`, `attach`, `detach`, `join`. A connection's first
+- **R-SPT-27 (Spotter's own messages).** `partly` (SPT-3 built the launch's and the operator's
+  window) On the operator and local sockets, every connection speaks newline-delimited JSON-RPC
+  2.0. Spotter's own methods are `_spotter/*` (ACP reserves every name without `_`): `launch`,
+  `hello` and its answers `bound` and `refused`, `output`, `settled` and `failed` (the server to
+  the launcher), `pid` and `exit` (the keeper's reports), `expect_launch` (opens the launch window
+  for one launch, until it is used or the operator closes it) and `close_launch`, `drain`, `stop`,
+  `queued`, `input`, `request_resolved`, `attach`, `detach`, `join`. A connection's first
   message decides what it is: `_spotter/hello` binds it as an agent stream; anything else makes it
   a client or control connection. Each method's params are listed in `docs/protocol.md`, which
   SPT-3 writes with the code.

@@ -1,0 +1,99 @@
+# Spotter's own messages (`_spotter/*`)
+
+SPEC R-SPT-27; built by [SPT-3](../tickets/SPT-3.md). On the operator and local sockets, every
+connection speaks newline-delimited JSON-RPC 2.0, one message per line, at most 64 KiB for a
+first line. Spotter's own methods are `_spotter/*`, since ACP reserves every name without `_`.
+Errors use Spotter's codes (SPEC R-SPT-28): `-33001` not permitted, `-33002` busy, `-33003`
+invalid launch or hello, `-32601` method not found.
+
+Both sockets live in the configuration's `runtime_dir`: `operator.sock` and `local.sock`, mode
+0660. The server checks every peer's uid (`SO_PEERCRED`) before reading a byte: the operator
+socket accepts root and the configured operator uids, the local socket only the agent's uid.
+
+## Operator socket
+
+Requests, each answered on the same connection; a connection may send several.
+
+| Method | Params | Result |
+|---|---|---|
+| `_spotter/expect_launch` | none | `{}`; error `-33001` once a launch holds the session |
+| `_spotter/close_launch` | none | `{}` |
+
+`expect_launch` opens the launch window for one launch: the next accepted launch closes it
+(SPEC R-SPT-4). `_spotter/drain` and `_spotter/stop` come with SPT-9.
+
+## Local socket
+
+A connection's first line decides what it is, and must arrive within 5 seconds. Nothing may
+follow it before the server answers.
+
+### The control connection: `_spotter/launch`
+
+A request, from `acp-spotter launch`:
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"_spotter/launch","params":{
+  "argv":["claude-agent-acp"],
+  "cwd":"/work/checkout",
+  "env":{"GH_TOKEN":"…"},
+  "prompt":"the first prompt's text"}}
+```
+
+- `argv`: the agent command, for the record (the server does not start it).
+- `cwd`: absolute; the session's `session/new` uses it.
+- `env`: only the entries whose names mark them secret (`*_KEY`, `*_TOKEN`, `*_SECRET`,
+  `*_PASSWORD`, `*_PAT`, `PGPASSWORD`, and names passed with `--mask-env`), for the masking list;
+  never recorded (SPEC R-SPT-5).
+- `prompt`: optional, a string or an array of ACP content blocks.
+
+The result is `{"launchId": "<32 hex>", "muxId": "<the mux id>"}`. Refusals: `-33001` when the
+operator has not opened the launch window, `-33002` when a launch already holds the session,
+`-33003` for invalid params.
+
+The connection then stays open. The server writes notifications:
+
+| Method | Params | When |
+|---|---|---|
+| `_spotter/output` | `{"text": …}` | a chunk of the agent's message text during the first prompt |
+| `_spotter/settled` | `{"stopReason": …, "exit": n or null}` | the first prompt settled (`stopReason` null when no prompt was given) |
+| `_spotter/failed` | `{"reason": …}` | the launch could not start a session (streams not bound in time, `initialize` or `session/new` failed) |
+| `_spotter/stop` | `{}` | the server asks the keeper to stop the agent |
+
+After the first prompt settles, the keeper writes (claims, SPEC R-SPT-5):
+
+| Method | Params |
+|---|---|
+| `_spotter/pid` | `{"pid": n}` |
+| `_spotter/exit` | `{"pid": n, "code": n or null, "signal": n or null}` |
+
+### The agent streams: `_spotter/hello`
+
+A notification, from the same process as the launch (its `SO_PEERCRED` pid), within 5 seconds of
+the launch's answer:
+
+```json
+{"jsonrpc":"2.0","method":"_spotter/hello","params":{"launchId":"…","stream":"stdio"}}
+```
+
+`stream` is `stdio` or `stderr`. The server answers with one line, `_spotter/bound`
+`{"stream": …}`, or `_spotter/refused` `{"reason": …}` and closes. After `bound`, the connection
+is the agent's: `stdio` carries its ACP stdin and stdout, `stderr` its stderr. When both are bound
+the server installs the session, sends `initialize` and `session/new`, and the launch's first
+prompt, if any.
+
+A launch that has not bound both streams within 5 seconds is void: the server writes
+`_spotter/failed` on its control connection.
+
+## `acp-spotter launch`
+
+```sh
+acp-spotter launch --socket <runtime_dir>/local.sock [--prompt-file PATH | --prompt-stdin] \
+  [--mask-env NAME,…] -- <agent command>
+```
+
+`--socket` may also come from `ACP_SPOTTER_LOCAL_SOCKET`. It prints the first prompt's message
+text and exits with SPEC R-SPT-6's status: a plain tool's own exit code; else 0 for `end_turn`,
+3 for `refusal`, 4 for `max_tokens` or `max_turn_requests`, 130 for `cancelled`, 1 for an error
+or a failed launch, and 2 when the server refused the launch. It leaves its keeper running as the
+agent's parent, with stdin, stdout and stderr on `/dev/null`, so a caller capturing its output
+does not wait for the agent.

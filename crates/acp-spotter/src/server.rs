@@ -27,6 +27,8 @@ const MUX_ID_MAX_LEN: usize = 128;
 pub const CLOSE_CODE_BAD_QUERY: u16 = 4400;
 pub const CLOSE_CODE_PEER_CONFLICT: u16 = 4409;
 pub const CLOSE_CODE_INTERNAL: u16 = 1011;
+/// The session is not running yet (launcher mode, before the launch): try again later.
+pub const CLOSE_CODE_TRY_AGAIN: u16 = 1013;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -51,6 +53,15 @@ pub struct AttachQuery {
 #[derive(Debug, Deserialize)]
 pub struct SessionDiscoveryQuery {
     pub cwd: Option<String>,
+}
+
+/// Launcher mode's HTTP surface: exactly `/acp` and `/healthz` (SPEC R-SPT-7;
+/// [SPT-3](../../../tickets/SPT-3.md)). No route spawns an agent or lists sessions.
+pub fn launcher_router(state: AppState) -> Router {
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/acp", get(acp_attach))
+        .with_state(state)
 }
 
 pub fn router(state: AppState) -> Router {
@@ -179,6 +190,14 @@ async fn handle_attach(state: AppState, q: AttachQuery, mut socket: WebSocket) {
         Err(RegistryError::ActorUnreachable) => {
             tracing::error!("mux actor unreachable mid-attach");
             close_with(&mut socket, CLOSE_CODE_INTERNAL, "mux unreachable").await;
+            return;
+        }
+        Err(RegistryError::UnknownMux) => {
+            close_with(&mut socket, CLOSE_CODE_BAD_QUERY, "unknown mux id").await;
+            return;
+        }
+        Err(RegistryError::NotReady | RegistryError::AlreadyLaunched) => {
+            close_with(&mut socket, CLOSE_CODE_TRY_AGAIN, "session not running").await;
             return;
         }
     };

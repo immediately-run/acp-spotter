@@ -357,6 +357,46 @@ So the core defaults are fail-closed:
 those requests. Use it only for diagnostics; Spotter's launcher mode will refuse
 it (SPEC.md R-SPT-26).
 
+## Launcher Mode (Spotter, SPT-3)
+
+`acp-spotter serve --config <file>` serves one session whose agent the server
+never starts: a launcher, running as the agent's user, starts it with two
+connections to the server's local socket as its stdio (SPEC.md R-SPT-1,
+R-SPT-4). The configuration is one TOML file (R-SPT-26); the server refuses to
+start, before it listens, on a configuration it cannot trust: wrong ownership
+or mode, a bad nonce or mux id, a short masking literal, a journal directory
+that already holds a segment, and, with `boundary = true`, an agent running as
+root or as the server, or directories another user could write.
+
+```toml
+mode = "launcher"
+mux_id = "leg-1"
+nonce = "<64 hex digits, new for every run>"
+issued_at = 1764583200          # Unix seconds
+boundary = true                 # the server runs as a user of its own
+agent_uid = 1001                # the only uid the local socket accepts
+operator_uids = []              # besides root
+runtime_dir = "/run/acp-spotter"
+journal_dir = "/var/lib/acp-spotter/journal"
+listen = "0.0.0.0:8765"
+```
+
+Then the operator opens the launch window and the agent's caller runs
+`acp-spotter launch` in place of the agent:
+
+```sh
+# operator (root or an operator uid)
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"_spotter/expect_launch"}' | socat - UNIX:/run/acp-spotter/operator.sock
+# the agent's user, e.g. in a leg script
+acp-spotter launch --socket /run/acp-spotter/local.sock --prompt-file brief.md -- claude-agent-acp
+```
+
+`launch` prints the first prompt's message text and exits with its status; its
+keeper stays the agent's parent. In launcher mode the HTTP surface is exactly
+`/acp` and `/healthz`, the only mux id served is the configured one, and
+clients that attach before the launch are closed with 1013 (try again).
+Spotter's own messages are in [docs/protocol.md](../../docs/protocol.md).
+
 ## CLI
 
 ```sh

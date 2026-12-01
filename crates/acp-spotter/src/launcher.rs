@@ -1,0 +1,639 @@
+//! The launcher mode's server side: the operator and local sockets, the launch, its two agent
+//! streams, and the server's own launch client, which initializes the agent, opens the session
+//! and sends the launch's first prompt ([SPT-3](../../../tickets/SPT-3.md); SPEC R-SPT-4,
+//! R-SPT-7, R-SPT-27, R-SPT-30, R-SPT-31).
+//!
+//! The server starts no process: a launcher, running as the agent's user, starts the agent with
+//! two connections to the local socket as its stdio, and the server attaches to them.
+
+use std::io::Read;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::unix::OwnedWriteHalf;
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{Mutex, mpsc};
+use tokio::time::{Instant, timeout};
+
+use crate::agent::process::AgentProcess;
+use crate::config::LauncherConfig;
+use crate::mux::{MuxHandle, MuxMsg, MuxRegistry};
+use crate::subscriber::{OutMsg, Subscriber};
+use crate::wire;
+
+/// How long a launch has to bind both agent streams, and a connection to send its first line.
+pub const HELLO_WINDOW: Duration = Duration::from_secs(5);
+/// The server's own client of the mux: the launch, attributed `local` (SPEC R-SPT-4).
+pub const LAUNCH_PEER_ID: &str = "spotter:launch";
+
+pub struct Launcher {
+    config: Arc<LauncherConfig>,
+    registry: Arc<MuxRegistry>,
+    state: Mutex<LaunchState>,
+}
+
+#[derive(Default)]
+struct LaunchState {
+    /// Opened by the operator (`_spotter/expect_launch`), closed by a launch or the operator.
+    window_open: bool,
+    /// A launch has bound its streams and holds the session (SPEC R-SPT-31).
+    session_started: bool,
+    pending: Option<Pending>,
+}
+
+struct Pending {
+    id: String,
+    pid: i32,
+    answered_at: Instant,
+    stdio: Option<UnixStream>,
+    stderr: Option<UnixStream>,
+    control: mpsc::UnboundedSender<String>,
+    cwd: String,
+    prompt: Option<Vec<Value>>,
+}
+
+impl Launcher {
+    pub fn new(config: Arc<LauncherConfig>, registry: Arc<MuxRegistry>) -> Arc<Self> {
+        Arc::new(Self {
+            config,
+            registry,
+            state: Mutex::new(LaunchState::default()),
+        })
+    }
+
+    /// Bind both sockets and serve them until the process ends.
+    pub async fn serve(self: Arc<Self>) -> Result<()> {
+        let operator = bind_socket(&self.config.operator_socket())?;
+        let local = bind_socket(&self.config.local_socket())?;
+        tracing::info!(
+            operator = %self.config.operator_socket().display(),
+            local = %self.config.local_socket().display(),
+            "launcher sockets listening"
+        );
+        let op = Arc::clone(&self);
+        let operator_task = tokio::spawn(async move { op.accept_operator(operator).await });
+        let local_task = tokio::spawn(async move { self.accept_local(local).await });
+        tokio::select! {
+            r = operator_task => r.context("operator socket task")?,
+            r = local_task => r.context("local socket task")?,
+        }
+    }
+
+    async fn accept_operator(self: Arc<Self>, listener: UnixListener) -> Result<()> {
+        loop {
+            let (stream, _) = listener.accept().await?;
+            let uid = match stream.peer_cred() {
+                Ok(cred) => cred.uid(),
+                Err(err) => {
+                    tracing::warn!(error = %err, "operator connection without credentials; closed");
+                    continue;
+                }
+            };
+            if !self.config.is_operator(uid) {
+                tracing::warn!(uid, "operator socket: uid not an operator; closed");
+                continue;
+            }
+            let me = Arc::clone(&self);
+            tokio::spawn(async move {
+                if let Err(err) = me.serve_operator(stream).await {
+                    tracing::debug!(error = %err, "operator connection ended");
+                }
+            });
+        }
+    }
+
+    /// The operator's requests (SPEC R-SPT-27). `_spotter/drain` and `_spotter/stop` come with
+    /// SPT-9.
+    async fn serve_operator(&self, stream: UnixStream) -> Result<()> {
+        let (read, mut write) = stream.into_split();
+        let mut reader = BufReader::new(read);
+        loop {
+            let Some(line) = read_line(&mut reader, None).await? else {
+                return Ok(());
+            };
+            let msg: Value = match serde_json::from_slice(&line) {
+                Ok(v) => v,
+                Err(_) => bail!("operator sent a line that is not JSON"),
+            };
+            let id = msg.get("id").cloned().unwrap_or(Value::Null);
+            let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+            let reply = match method {
+                wire::EXPECT_LAUNCH => {
+                    let mut state = self.state.lock().await;
+                    if state.session_started {
+                        wire::error(
+                            &id,
+                            wire::ERR_NOT_PERMITTED,
+                            "a launch already holds the session",
+                        )
+                    } else {
+                        state.window_open = true;
+                        tracing::info!("operator opened the launch window");
+                        wire::result(&id, json!({}))
+                    }
+                }
+                wire::CLOSE_LAUNCH => {
+                    self.state.lock().await.window_open = false;
+                    wire::result(&id, json!({}))
+                }
+                _ => wire::error(&id, wire::ERR_METHOD_NOT_FOUND, "method not found"),
+            };
+            write_line(&mut write, &reply).await?;
+        }
+    }
+
+    async fn accept_local(self: Arc<Self>, listener: UnixListener) -> Result<()> {
+        loop {
+            let (stream, _) = listener.accept().await?;
+            let cred = match stream.peer_cred() {
+                Ok(cred) => cred,
+                Err(err) => {
+                    tracing::warn!(error = %err, "local connection without credentials; closed");
+                    continue;
+                }
+            };
+            if cred.uid() != self.config.agent_uid {
+                tracing::warn!(
+                    uid = cred.uid(),
+                    "local socket: uid is not the agent's; closed"
+                );
+                continue;
+            }
+            let Some(pid) = cred.pid() else {
+                tracing::warn!("local connection without a pid; closed");
+                continue;
+            };
+            let me = Arc::clone(&self);
+            tokio::spawn(async move {
+                if let Err(err) = me.serve_local(stream, pid).await {
+                    tracing::warn!(error = %err, pid, "local connection refused");
+                }
+            });
+        }
+    }
+
+    /// A local connection's first line decides what it is: a launch's control connection, or one
+    /// of its agent streams (SPEC R-SPT-27).
+    async fn serve_local(self: Arc<Self>, stream: UnixStream, pid: i32) -> Result<()> {
+        let mut reader = BufReader::new(stream);
+        let Some(line) = read_line(&mut reader, Some(HELLO_WINDOW)).await? else {
+            return Ok(());
+        };
+        // Nothing may follow the first line until the server answers it: what the client sent
+        // after it would otherwise be lost, or reach the agent.
+        if !reader.buffer().is_empty() {
+            bail!("bytes after the first line, before the server answered");
+        }
+        let stream = reader.into_inner();
+        let msg: Value = serde_json::from_slice(&line).context("first line is not JSON")?;
+        match msg.get("method").and_then(Value::as_str) {
+            Some(wire::LAUNCH) => self.handle_launch(stream, pid, msg).await,
+            Some(wire::HELLO) => self.handle_hello(stream, pid, msg).await,
+            _ => bail!("first line is neither a launch nor a hello"),
+        }
+    }
+
+    async fn handle_launch(
+        self: Arc<Self>,
+        stream: UnixStream,
+        pid: i32,
+        msg: Value,
+    ) -> Result<()> {
+        let id = msg.get("id").cloned().unwrap_or(Value::Null);
+        let (read, mut write) = stream.into_split();
+        let params = msg.get("params").cloned().unwrap_or(Value::Null);
+        let parsed = match parse_launch(&params) {
+            Ok(p) => p,
+            Err(reason) => {
+                write_line(
+                    &mut write,
+                    &wire::error(&id, wire::ERR_INVALID_LAUNCH, &reason),
+                )
+                .await?;
+                bail!("invalid launch: {reason}");
+            }
+        };
+        let launch_id = random_hex(16)?;
+        let (control_tx, control_rx) = mpsc::unbounded_channel::<String>();
+        {
+            let mut state = self.state.lock().await;
+            let refusal = if state.session_started || state.pending.is_some() {
+                Some((wire::ERR_BUSY, "a launch already holds the session"))
+            } else if !state.window_open {
+                Some((
+                    wire::ERR_NOT_PERMITTED,
+                    "the operator has not opened the launch window",
+                ))
+            } else {
+                None
+            };
+            if let Some((code, reason)) = refusal {
+                drop(state);
+                write_line(&mut write, &wire::error(&id, code, reason)).await?;
+                bail!("launch refused: {reason}");
+            }
+            state.window_open = false;
+            state.pending = Some(Pending {
+                id: launch_id.clone(),
+                pid,
+                answered_at: Instant::now(),
+                stdio: None,
+                stderr: None,
+                control: control_tx,
+                cwd: parsed.cwd,
+                prompt: parsed.prompt,
+            });
+        }
+        write_line(
+            &mut write,
+            &wire::result(
+                &id,
+                json!({"launchId": launch_id, "muxId": self.config.mux_id}),
+            ),
+        )
+        .await?;
+        tracing::info!(pid, argv = ?parsed.argv, "launch accepted; waiting for its streams");
+
+        // The control connection: the server's lines out; the keeper's reports in.
+        tokio::spawn(write_control(write, control_rx));
+        tokio::spawn(read_control(read));
+
+        // A launch that does not bind both streams in time is void.
+        let me = Arc::clone(&self);
+        tokio::spawn(async move {
+            tokio::time::sleep(HELLO_WINDOW).await;
+            let mut state = me.state.lock().await;
+            if state.pending.as_ref().is_some_and(|p| p.id == launch_id) {
+                let pending = state.pending.take().expect("checked above");
+                let _ = pending.control.send(wire::notification(
+                    wire::FAILED,
+                    json!({"reason": "the agent streams were not bound within 5 seconds"}),
+                ));
+                tracing::warn!("launch void: its streams were not bound in time");
+            }
+        });
+        Ok(())
+    }
+
+    async fn handle_hello(
+        self: Arc<Self>,
+        mut stream: UnixStream,
+        pid: i32,
+        msg: Value,
+    ) -> Result<()> {
+        let params = msg.get("params").cloned().unwrap_or(Value::Null);
+        let launch_id = params.get("launchId").and_then(Value::as_str).unwrap_or("");
+        let which = params.get("stream").and_then(Value::as_str).unwrap_or("");
+        let mut state = self.state.lock().await;
+        let refusal = match state.pending.as_ref() {
+            None => Some("no launch is waiting for its streams"),
+            Some(p) if p.id != launch_id => Some("unknown launch id"),
+            Some(p) if p.pid != pid => Some("a hello must come from the launching process"),
+            Some(p) if p.answered_at.elapsed() > HELLO_WINDOW => Some("the hello came too late"),
+            Some(p) if which == wire::STREAM_STDIO && p.stdio.is_some() => {
+                Some("stdio already bound")
+            }
+            Some(p) if which == wire::STREAM_STDERR && p.stderr.is_some() => {
+                Some("stderr already bound")
+            }
+            Some(_) if which != wire::STREAM_STDIO && which != wire::STREAM_STDERR => {
+                Some("unknown stream")
+            }
+            Some(_) => None,
+        };
+        if let Some(reason) = refusal {
+            drop(state);
+            let line = wire::notification(wire::REFUSED, json!({"reason": reason}));
+            let _ = stream.write_all(format!("{line}\n").as_bytes()).await;
+            bail!("hello refused: {reason}");
+        }
+        let bound = wire::notification(wire::BOUND, json!({"stream": which}));
+        stream.write_all(format!("{bound}\n").as_bytes()).await?;
+        let pending = state.pending.as_mut().expect("checked above");
+        if which == wire::STREAM_STDIO {
+            pending.stdio = Some(stream);
+        } else {
+            pending.stderr = Some(stream);
+        }
+        if pending.stdio.is_none() || pending.stderr.is_none() {
+            return Ok(());
+        }
+        let pending = state.pending.take().expect("checked above");
+        state.session_started = true;
+        drop(state);
+        self.start_session(pending).await
+    }
+
+    /// Both streams are bound: install the session and run the server's launch client in it.
+    async fn start_session(self: Arc<Self>, pending: Pending) -> Result<()> {
+        let control = pending.control.clone();
+        let stop_control = pending.control.clone();
+        let agent = AgentProcess::launched(
+            pending.stdio.expect("bound"),
+            pending.stderr.expect("bound"),
+            Box::new(move || {
+                let _ = stop_control.send(wire::notification(wire::STOP, json!({})));
+            }),
+        );
+        let (out_tx, out_rx) = mpsc::unbounded_channel();
+        let subscriber = Subscriber::new(
+            LAUNCH_PEER_ID.to_string(),
+            Some("launch".to_string()),
+            Some("local".to_string()),
+            true,
+            out_tx,
+        );
+        let handle = match self
+            .registry
+            .install_launched(agent, subscriber, pending.cwd.clone())
+            .await
+        {
+            Ok(h) => h,
+            Err(err) => {
+                let _ = control.send(wire::notification(
+                    wire::FAILED,
+                    json!({"reason": err.to_string()}),
+                ));
+                bail!("could not install the session: {err}");
+            }
+        };
+        tokio::spawn(run_launch_client(
+            handle,
+            out_rx,
+            control,
+            pending.cwd,
+            pending.prompt,
+        ));
+        Ok(())
+    }
+}
+
+struct ParsedLaunch {
+    argv: Vec<String>,
+    cwd: String,
+    prompt: Option<Vec<Value>>,
+}
+
+fn parse_launch(params: &Value) -> Result<ParsedLaunch, String> {
+    let argv: Vec<String> = params
+        .get("argv")
+        .and_then(Value::as_array)
+        .ok_or("argv is missing")?
+        .iter()
+        .map(|v| {
+            v.as_str()
+                .map(str::to_string)
+                .ok_or("argv holds a non-string")
+        })
+        .collect::<Result<_, _>>()?;
+    if argv.is_empty() {
+        return Err("argv is empty".into());
+    }
+    let cwd = params
+        .get("cwd")
+        .and_then(Value::as_str)
+        .filter(|c| c.starts_with('/'))
+        .ok_or("cwd must be an absolute path")?
+        .to_string();
+    if let Some(env) = params.get("env")
+        && !env
+            .as_object()
+            .is_some_and(|m| m.values().all(Value::is_string))
+    {
+        return Err("env must map names to strings".into());
+    }
+    let prompt = match params.get("prompt") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(vec![json!({"type": "text", "text": text})]),
+        Some(Value::Array(blocks)) => Some(blocks.clone()),
+        Some(_) => return Err("prompt must be text or an array of content blocks".into()),
+    };
+    Ok(ParsedLaunch { argv, cwd, prompt })
+}
+
+/// The server's own ACP client of the launched agent (SPEC R-SPT-30): `initialize` advertising
+/// nothing the server does not route, `session/new` in the launch's cwd, then the launch's first
+/// prompt, whose message text is streamed back to the launcher (SPEC R-SPT-4, R-SPT-6).
+async fn run_launch_client(
+    handle: MuxHandle,
+    mut out_rx: mpsc::UnboundedReceiver<OutMsg>,
+    control: mpsc::UnboundedSender<String>,
+    cwd: String,
+    prompt: Option<Vec<Value>>,
+) {
+    let fail = |reason: String| {
+        tracing::warn!(%reason, "launch client failed");
+        let _ = control.send(wire::notification(wire::FAILED, json!({"reason": reason})));
+    };
+    let send = |line: String| {
+        let handle = handle.clone();
+        async move {
+            handle
+                .tx
+                .send(MuxMsg::InboundFromSubscriber {
+                    peer_id: LAUNCH_PEER_ID.to_string(),
+                    bytes: line.into_bytes(),
+                })
+                .await
+                .is_ok()
+        }
+    };
+
+    let initialize = wire::request(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": 1,
+            "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false},
+            "clientInfo": {"name": "acp-spotter", "version": env!("CARGO_PKG_VERSION")},
+        }),
+    );
+    if !send(initialize).await {
+        return fail("the session ended before initialize".into());
+    }
+    if let Err(reason) = await_response(&mut out_rx, 1, None).await {
+        return fail(format!("initialize: {reason}"));
+    }
+    if !send(wire::request(
+        2,
+        "session/new",
+        json!({"cwd": cwd, "mcpServers": []}),
+    ))
+    .await
+    {
+        return fail("the session ended before session/new".into());
+    }
+    let session_id = match await_response(&mut out_rx, 2, None).await {
+        Ok(result) => match result.get("sessionId").and_then(Value::as_str) {
+            Some(id) => id.to_string(),
+            None => return fail("session/new answered without a sessionId".into()),
+        },
+        Err(reason) => return fail(format!("session/new: {reason}")),
+    };
+    tracing::info!(%session_id, "launched agent's session is open");
+
+    if let Some(prompt) = prompt {
+        let line = wire::request(
+            3,
+            "session/prompt",
+            json!({"sessionId": session_id, "prompt": prompt}),
+        );
+        if !send(line).await {
+            return fail("the session ended before the first prompt".into());
+        }
+        match await_response(&mut out_rx, 3, Some(&control)).await {
+            Ok(result) => {
+                let stop = result
+                    .get("stopReason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("end_turn")
+                    .to_string();
+                let tool_exit = result
+                    .get("_meta")
+                    .and_then(|m| m.get("spotter"))
+                    .and_then(|s| s.get("exit"))
+                    .and_then(Value::as_i64);
+                let _ = control.send(wire::notification(
+                    wire::SETTLED,
+                    json!({"stopReason": stop, "exit": tool_exit}),
+                ));
+            }
+            Err(reason) => return fail(format!("first prompt: {reason}")),
+        }
+    } else {
+        let _ = control.send(wire::notification(
+            wire::SETTLED,
+            json!({"stopReason": null}),
+        ));
+    }
+    // The launch client stays attached for the session's life, so the session has no idle
+    // timeout (SPEC R-SPT-24); what it receives from here on is not its to act on.
+    while out_rx.recv().await.is_some() {}
+}
+
+/// Wait for the response to request `id`, streaming agent message text to `output` meanwhile.
+async fn await_response(
+    out_rx: &mut mpsc::UnboundedReceiver<OutMsg>,
+    id: u64,
+    output: Option<&mpsc::UnboundedSender<String>>,
+) -> Result<Value, String> {
+    while let Some(msg) = out_rx.recv().await {
+        let OutMsg::Frame(bytes) = msg else {
+            return Err("the session closed".into());
+        };
+        let Ok(frame) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        if frame.get("id").and_then(Value::as_u64) == Some(id) && frame.get("method").is_none() {
+            if let Some(err) = frame.get("error") {
+                return Err(err.to_string());
+            }
+            return Ok(frame.get("result").cloned().unwrap_or(Value::Null));
+        }
+        if let Some(output) = output
+            && frame.get("method").and_then(Value::as_str) == Some("session/update")
+        {
+            let update = &frame["params"]["update"];
+            if update.get("sessionUpdate").and_then(Value::as_str) == Some("agent_message_chunk")
+                && let Some(text) = update["content"].get("text").and_then(Value::as_str)
+            {
+                let _ = output.send(wire::notification(wire::OUTPUT, json!({"text": text})));
+            }
+        }
+    }
+    Err("the session ended".into())
+}
+
+async fn write_control(mut write: OwnedWriteHalf, mut rx: mpsc::UnboundedReceiver<String>) {
+    while let Some(line) = rx.recv().await {
+        if write_line(&mut write, &line).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// The keeper's reports: claims, recorded as such (SPEC R-SPT-5). The journal records them from
+/// SPT-6; until then they are logged.
+async fn read_control(read: tokio::net::unix::OwnedReadHalf) {
+    let mut reader = BufReader::new(read);
+    loop {
+        match read_line(&mut reader, None).await {
+            Ok(Some(line)) => {
+                let Ok(msg) = serde_json::from_slice::<Value>(&line) else {
+                    continue;
+                };
+                match msg.get("method").and_then(Value::as_str) {
+                    Some(wire::PID) => {
+                        tracing::info!(params = %msg["params"], "keeper reports the agent's pid (claimed)")
+                    }
+                    Some(wire::EXIT) => {
+                        tracing::info!(params = %msg["params"], "keeper reports the agent's exit (claimed)")
+                    }
+                    _ => tracing::debug!("unexpected line on the control connection"),
+                }
+            }
+            _ => return,
+        }
+    }
+}
+
+/// One line, at most `wire::FIRST_LINE_MAX` bytes, within `deadline` if given. `None` at EOF.
+async fn read_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    deadline: Option<Duration>,
+) -> Result<Option<Vec<u8>>> {
+    let mut buf = Vec::new();
+    let mut limited = (&mut *reader).take(wire::FIRST_LINE_MAX as u64 + 1);
+    let read = limited.read_until(b'\n', &mut buf);
+    let n = match deadline {
+        Some(d) => timeout(d, read)
+            .await
+            .context("no line within the window")??,
+        None => read.await?,
+    };
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > wire::FIRST_LINE_MAX {
+        bail!("a line over {} bytes", wire::FIRST_LINE_MAX);
+    }
+    if buf.ends_with(b"\n") {
+        buf.pop();
+    } else {
+        bail!("a line with no newline");
+    }
+    Ok(Some(buf))
+}
+
+async fn write_line(write: &mut OwnedWriteHalf, line: &str) -> Result<()> {
+    write.write_all(line.as_bytes()).await?;
+    write.write_all(b"\n").await?;
+    Ok(())
+}
+
+/// Bind a socket in the runtime directory, replacing a stale socket file (never another kind of
+/// file), at mode 0660: the directory's group decides who else may connect (SPEC R-SPT-7).
+fn bind_socket(path: &Path) -> Result<UnixListener> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if !meta.file_type().is_socket() {
+            bail!("{} exists and is not a socket", path.display());
+        }
+        std::fs::remove_file(path).with_context(|| format!("remove stale {}", path.display()))?;
+    }
+    let listener = UnixListener::bind(path).with_context(|| format!("bind {}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))?;
+    Ok(listener)
+}
+
+fn random_hex(bytes: usize) -> Result<String> {
+    let mut buf = vec![0u8; bytes];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut buf))
+        .context("read /dev/urandom")?;
+    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
+}

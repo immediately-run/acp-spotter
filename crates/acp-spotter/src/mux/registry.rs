@@ -40,6 +40,15 @@ pub enum RegistryError {
     AgentSpawn(#[from] anyhow::Error),
     #[error("mux actor not reachable")]
     ActorUnreachable,
+    /// Launcher mode: this server serves one mux id (SPEC R-SPT-31).
+    #[error("this server does not serve that mux id")]
+    UnknownMux,
+    /// Launcher mode: the agent has not been launched yet, or its session has ended.
+    #[error("the session is not running")]
+    NotReady,
+    /// Launcher mode: a launch already holds the session.
+    #[error("a launch already holds the session")]
+    AlreadyLaunched,
 }
 
 #[derive(Debug, Error)]
@@ -82,7 +91,13 @@ pub struct MuxRegistry {
     replay_store: Option<Arc<ReplayStore>>,
     extension_factory: Arc<dyn Fn() -> Box<dyn MuxExtension> + Send + Sync>,
     muxes: Mutex<HashMap<String, MuxHandle>>,
+    /// Launcher mode's one mux id ([SPT-3](../../../../tickets/SPT-3.md); SPEC R-SPT-31): no
+    /// other id is served, nothing is spawned on attach, and clients wait for the launch.
+    launcher_mux: Option<String>,
 }
+
+/// Launcher mode keeps the session for as long as its agent runs (SPEC R-SPT-24): no idle TTL.
+const LAUNCHER_MUX_TTL: Duration = Duration::from_secs(10 * 365 * 24 * 60 * 60);
 
 impl MuxRegistry {
     pub fn new(
@@ -138,6 +153,7 @@ impl MuxRegistry {
             client_tool_policy,
             replay_store,
             extension_factory: Arc::new(extension_factory),
+            launcher_mux: None,
             muxes: Mutex::new(HashMap::new()),
         })
     }
@@ -166,11 +182,74 @@ impl MuxRegistry {
         result
     }
 
+    /// A registry for launcher mode: one mux id, served once its agent is launched
+    /// ([SPT-3](../../../../tickets/SPT-3.md)).
+    pub fn launcher(mux_id: String, client_tool_policy: ClientToolPolicy) -> Arc<Self> {
+        Arc::new(Self {
+            agent_cmd: None,
+            replay_policy: ReplayTurns::Unbounded,
+            mux_ttl: LAUNCHER_MUX_TTL,
+            client_tool_policy,
+            replay_store: None,
+            extension_factory: Arc::new(|| Box::new(NoopExtension) as Box<dyn MuxExtension>),
+            muxes: Mutex::new(HashMap::new()),
+            launcher_mux: Some(mux_id),
+        })
+    }
+
+    pub fn is_launcher(&self) -> bool {
+        self.launcher_mux.is_some()
+    }
+
+    /// Install the launched agent's mux, with the server's own launch client as its first
+    /// subscriber. Refused if this is not launcher mode or a session already ran.
+    pub async fn install_launched(
+        self: &Arc<Self>,
+        agent: AgentProcess,
+        subscriber: Subscriber,
+        agent_cwd: String,
+    ) -> Result<MuxHandle, RegistryError> {
+        let Some(mux_id) = self.launcher_mux.clone() else {
+            return Err(RegistryError::UnknownMux);
+        };
+        let mut muxes = self.muxes.lock().await;
+        if muxes.contains_key(&mux_id) {
+            return Err(RegistryError::AlreadyLaunched);
+        }
+        let (handle, _actor) = spawn_mux_with_extension(
+            subscriber,
+            agent,
+            mux_id.clone(),
+            MuxOptions {
+                replay_policy: self.replay_policy,
+                mux_ttl: self.mux_ttl,
+                client_tool_policy: self.client_tool_policy,
+                agent_cwd,
+                replay_store: self.replay_store.clone(),
+            },
+            (self.extension_factory)(),
+        );
+        muxes.insert(mux_id.clone(), handle.clone());
+        tracing::info!(mux = %mux_id, "launched agent's session installed");
+        Ok(handle)
+    }
+
     pub async fn attach(
         self: &Arc<Self>,
         mux_id: &str,
         subscriber: Subscriber,
     ) -> Result<MuxHandle, RegistryError> {
+        if let Some(only) = &self.launcher_mux {
+            if mux_id != only {
+                return Err(RegistryError::UnknownMux);
+            }
+            let handle = self.muxes.lock().await.get(mux_id).cloned();
+            let Some(handle) = handle.filter(MuxHandle::is_alive) else {
+                return Err(RegistryError::NotReady);
+            };
+            self.try_join(&handle, subscriber).await?;
+            return Ok(handle);
+        }
         let existing = {
             let mut muxes = self.muxes.lock().await;
             match muxes.get(mux_id) {
