@@ -486,6 +486,14 @@ credentials, which is the sandbox's to bound.
     which lets an agent hide what it does after flooding the journal.
   - **Upstream is told privately first** about the agent-output weakness Spotter inherited; Spotter's
     public text stays general until acp-mux's author has had time to respond.
+- **The owner's decisions on the Fieldhouse embedding (2026-12-01):**
+  - **Baton signs joins** (`leg.join`, baton B-459). Rejected: the runner host signing them, which
+    would make every host a join issuer and leave Baton without the record of who joined.
+  - **opencode moves first** (Fieldhouse FLDH-82, Spotter SPT-19), then Claude Code.
+  - **The host checks the chain in Node**, independently of Spotter's `journal-verify`, which runs in
+    the sandbox the host does not trust (R-SPT-20).
+  - **Steering moves to Spotter once an end-to-end test has proven it** (Fieldhouse FLDH-83); until
+    then the leg page shows the journal view only.
 
 ## 14. Open questions, and where they now live
 
