@@ -215,6 +215,7 @@ impl MuxRegistry {
         agent_cwd: String,
         mask: Arc<MaskList>,
         journal: Option<Journal>,
+        permissions: crate::mux::PermissionPolicy,
     ) -> Result<MuxHandle, RegistryError> {
         let Some(mux_id) = self.launcher_mux.clone() else {
             return Err(RegistryError::UnknownMux);
@@ -228,6 +229,7 @@ impl MuxRegistry {
             agent,
             mux_id.clone(),
             MuxOptions {
+                permissions,
                 journal,
                 mask,
                 replay_policy: self.replay_policy,
@@ -313,6 +315,7 @@ impl MuxRegistry {
             agent,
             mux_id.to_string(),
             MuxOptions {
+                permissions: Default::default(),
                 journal: None,
                 mask: Arc::clone(&self.mask),
                 replay_policy: self.replay_policy,

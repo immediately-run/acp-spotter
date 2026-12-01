@@ -38,7 +38,7 @@ pub struct Authority {
 }
 
 impl Authority {
-    fn steers(&self) -> bool {
+    pub fn steers(&self) -> bool {
         match self.class {
             AuthorClass::Operator => true,
             AuthorClass::Person => self.mode == Mode::Steer,
@@ -111,11 +111,8 @@ fn judge_request(who: &Authority, req: IncomingRequest) -> Verdict {
                 ..req
             }))
         }
-        "session/load" | "session/resume" => refuse(
-            req.id,
-            NOT_IN_SCOPE,
-            "answered by the server itself, not yet built (SPT-13); this session is shared",
-        ),
+        // Answered by the server from its own state, never forwarded (SPEC R-SPT-12).
+        "session/load" | "session/resume" => rebuilt(&["sessionId"]).into(),
         "session/prompt" if who.steers() => rebuilt(&["sessionId", "prompt"]).into(),
         "session/set_mode" if who.steers() => {
             let mode = params.get("modeId").and_then(Value::as_str).unwrap_or("");
@@ -325,23 +322,19 @@ mod tests {
     }
 
     #[test]
-    fn session_load_and_resume_are_never_forwarded() {
+    fn session_load_and_resume_reach_the_server_with_the_session_id_only() {
         let steer = who(AuthorClass::Person, Mode::Steer);
         for method in ["session/load", "session/resume"] {
             let v = judge(
                 &steer,
-                frame(json!({"jsonrpc":"2.0","id":1,"method":method,"params":{"sessionId":"s"}})),
-            );
-            assert!(
-                matches!(
-                    v,
-                    Verdict::Refuse {
-                        code: NOT_IN_SCOPE,
-                        ..
-                    }
+                frame(
+                    json!({"jsonrpc":"2.0","id":1,"method":method,"params":{"sessionId":"s","cwd":"/","mcpServers":[{"name":"x"}]}}),
                 ),
-                "{method}: {v:?}"
             );
+            let Verdict::Pass(Incoming::Request(req)) = v else {
+                panic!("{method}: {v:?}");
+            };
+            assert_eq!(req.params, Some(json!({"sessionId": "s"})), "{method}");
         }
     }
 

@@ -344,9 +344,16 @@ async fn a_view_person_is_refused_where_a_steer_person_prompts() {
         "end_turn"
     );
 
-    // A shared session's history is never replayed by forwarding session/load.
+    // A shared session's history is never replayed by forwarding session/load: the server
+    // answers it (SPEC R-SPT-12), and the agent never sees it.
     send(&mut steer, json!({"jsonrpc": "2.0", "id": 3, "method": "session/load", "params": {"sessionId": "sess-mock", "cwd": "/", "mcpServers": []}})).await;
-    assert_eq!(answer_to(&mut steer, 3).await["error"]["code"], -33004);
+    assert!(answer_to(&mut steer, 3).await.get("result").is_some());
+    assert!(
+        !journal_records(&server)
+            .iter()
+            .any(|r| r["k"] == "acp.in" && r["m"]["method"] == "session/load"),
+        "session/load reached the agent"
+    );
 }
 
 #[test]

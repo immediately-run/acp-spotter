@@ -154,7 +154,7 @@ to run; it makes a session safe to share, as far as §12 says.
   connection, and the roster does not change, until the join verifies. A refused or late join
   closes the connection with code 4401. A connection is closed at its join's `exp` (code 4408);
   the client reconnects with a fresh join. A closed connection's queued prompts are dropped.
-- **R-SPT-10 (view and steer).** `partly` (SPT-4: `view-only` makes every person `view`; its permission requests answered by the default is SPT-13's) Replaced by §5's table. A mux id marked `view-only` in
+- **R-SPT-10 (view and steer).** `built` (SPT-4: `view-only` makes every person `view`; SPT-13: its permission requests answered by the default) Replaced by §5's table. A mux id marked `view-only` in
   the configuration (Baton's autonomous legs) is view for every person whatever the join says,
   and the agent's permission requests there are answered by the configured default,
   synchronously, before any client sees them, and offered to no one.
@@ -167,7 +167,7 @@ to run; it makes a session safe to share, as far as §12 says.
 
 ## 5. Routing and the authority table
 
-- **R-SPT-12 (what reaches whom).** `partly` acp-mux's routing stays: request ids rewritten per
+- **R-SPT-12 (what reaches whom).** `built` (SPT-12, SPT-13; a joining client's replay from the journal is SPT-17's) acp-mux's routing stays: request ids rewritten per
   client, a response only to the client that asked, notifications fanned out, a replay for a
   joining client (`built`). Amended:
   - **From the agent, an allowlist** (`built` by SPT-12, except the configured `_`-extension
@@ -184,14 +184,21 @@ to run; it makes a session safe to share, as far as §12 says.
     agent is the server's serialization of what it parsed, so a duplicate key or another parser
     difference cannot make a client read a message the server did not.
   - **Agent requests go to whom §5's table says**, and are resolved by the first eligible answer.
-    The others are told with `_spotter/request_resolved`. When the server forwards
+    The others are told with `_spotter/request_resolved` (`{"id", "by", "outcome"}`; `by` is the
+    answerer, or `{"class": "spotter", "reason"}` when the server answered). A client the table
+    allows that joins while a request is pending is offered it then. When the server forwards
     `session/cancel`, it answers every pending `session/request_permission` of the session
     `cancelled` itself, as ACP v1 requires of a client.
   - **A permission request with no eligible client connected** waits `permission_wait_s` **(owner)**
-    (default 600), then gets the configured default answer (default: reject).
+    (default 600), then gets the configured default answer (default: reject, the request's first
+    `reject_once` option, else its first `reject_always`; a request offering no reject is answered
+    `cancelled`).
   - **`session/new`, `session/load` and `session/resume` from a client are answered by the server**
     from its own state and the journal, and never forwarded: one agent session is shared, and a
-    forwarded `session/load` would replay the whole history to everyone.
+    forwarded `session/load` would replay the whole history to everyone. For the live session only
+    (another id is answered `-32002`): `session/load` replays the session's updates to that client
+    and answers with what `session/new` answered, its id aside; `session/resume` answers alone.
+    Until SPT-17 the history comes from the in-memory replay; the spawn mode still forwards them.
   - acp-mux's proxy-local `session/attach` and `session/detach` (from the draft ACP proposal for
     multi-client attach, PR #533, not standard ACP) are kept as aliases of `_spotter/attach` and
     `_spotter/detach`; `after_message`, which acp-mux silently treated as `full`, is refused until
