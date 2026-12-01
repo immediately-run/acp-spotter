@@ -4,7 +4,7 @@
 and buildability review, and a security review). Each rule carries a status: `built` (the code
 does it today), `partly`, `planned`, or `withdrawn`. Rules are numbered `R-SPT-n`, never
 renumbered, amended in place; a withdrawn rule keeps its number. A rule marked **(owner)** holds a
-recommendation that waits for the owner's decision (§14). Spotter is a fork of
+default the owner may still change (§14); a decision carries the owner's name and date. Spotter is a fork of
 [acp-mux](https://github.com/lsaether/acp-mux) v0.1.3; what is `built` here is acp-mux's work.
 
 ## 0. What Spotter is
@@ -26,7 +26,7 @@ It promises, within the limits §12 states:
 Spotter is not an agent, not an ACP client UI, and not a sandbox. It does not make an agent safe
 to run; it makes a session safe to share, as far as §12 says.
 
-**Scope of 0.1** (owner): one agent session per Spotter server, ACP v1. Delegated sessions
+**Scope of 0.1** (the owner, 2026-12-01): one agent session per Spotter server, ACP v1. Delegated sessions
 (children) and ACP v2 come later (R-SPT-25, R-SPT-31).
 
 ## 1. Terms
@@ -87,7 +87,7 @@ to run; it makes a session safe to share, as far as §12 says.
      exits. The foreground `launch` process returns when the first prompt settles (below) and
      leaves the keeper running.
 
-  **The first prompt travels with the launch** (owner): the server sends it after `session/new`
+  **The first prompt travels with the launch** (the owner, 2026-12-01): the server sends it after `session/new`
   and streams that prompt's message text back on the control connection, which the foreground
   `launch` writes to its stdout, exiting with R-SPT-6's status. After that, the session accepts no
   `local` prompt (§5). So the only `local` input that can ever steer the session is the one the
@@ -179,8 +179,8 @@ to run; it makes a session safe to share, as far as §12 says.
     The others are told with `_spotter/request_resolved`. When the server forwards
     `session/cancel`, it answers every pending `session/request_permission` of the session
     `cancelled` itself, as ACP v1 requires of a client.
-  - **A permission request with no eligible client connected** waits `permission_wait_s` (owner;
-    recommended 600), then gets the configured default (recommended: reject).
+  - **A permission request with no eligible client connected** waits `permission_wait_s` **(owner)**
+    (default 600), then gets the configured default answer (default: reject).
   - **`session/new`, `session/load` and `session/resume` from a client are answered by the server**
     from its own state and the journal, and never forwarded: one agent session is shared, and a
     forwarded `session/load` would replay the whole history to everyone.
@@ -274,7 +274,7 @@ to run; it makes a session safe to share, as far as §12 says.
   permission request, or is an input. A segment rolls at 16 MiB; a segment once rolled is never
   written again. The journal holds a write lock on its directory while the server runs. The
   journal's total is capped (default 512 MiB), and `agent.stderr` has its own budget (default
-  16 MiB). **When the cap is reached or a write fails, the server fails closed** (owner): it stops
+  16 MiB). **When the cap is reached or a write fails, the server fails closed** (the owner, 2026-12-01): it stops
   forwarding in both directions, writes a `note` if it can, and drains (R-SPT-23). A session that
   cannot be recorded does not go on unrecorded.
 - **R-SPT-20 (the follower).** `planned` `acp-spotter follow --from <seq> --expect <h>` runs as a
@@ -323,7 +323,7 @@ to run; it makes a session safe to share, as far as §12 says.
   versions. Under v2, R-SPT-13's queue gives way to v2's own prompt lifecycle, in which an agent
   inserts or holds every prompt and returns its `messageId`, and the echo of R-SPT-8 gives way to
   the agent's own user message, matched to its author by `messageId`.
-- **R-SPT-31 (one session; children later).** `planned` (owner) A server serves its configured mux
+- **R-SPT-31 (one session; children later).** `planned` (the owner, 2026-12-01) A server serves its configured mux
   id and one launch. Delegated sessions (children) are left out of 0.1: ACP v1's subagent sessions,
   stable since 2026-11-20 and opted into with `clientCapabilities.subagents`, are where they will
   be specified, and ACP says a client may not prompt or load a child, which differs from the Baton
@@ -441,25 +441,30 @@ credentials, which is the sandbox's to bound.
   - The replay is the journal, cuts included, so memory stays bounded (R-SPT-16).
   - The follower is neither root nor trusted; the host checks the chain (R-SPT-20).
   - No version translation between ACP v1 and v2 (R-SPT-25).
+- **The owner's decisions on the review (2026-12-01):**
+  - **The first prompt rides the launch**, and no other `local` prompt is accepted (R-SPT-4).
+    Rejected: the executor sending it as the operator, which would move prompt construction out of
+    the courses' leg scripts.
+  - **Delegation leaves 0.1** (R-SPT-31), to be designed on ACP v1's subagent sessions (SPT-15).
+  - **Fail closed** when the journal cannot record (R-SPT-19). Rejected: running on unrecorded,
+    which lets an agent hide what it does after flooding the journal.
+  - **Upstream is told privately first** about the agent-output weakness Spotter inherited; Spotter's
+    public text stays general until acp-mux's author has had time to respond.
 
-## 14. Questions for the owner
+## 14. Open questions, and where they now live
 
-Recommendations are written into the rules marked (owner); each awaits a yes or a change.
+The owner answered the review's design questions on 2026-12-01 (§13). What remains has a default in
+force and a ticket that owns it:
 
-1. **The first prompt** comes with the launch, from the leg script, on the launching process's own
-   connection, and no other `local` prompt is accepted (R-SPT-4). Alternative: the executor sends it
-   as the operator, which moves prompt construction out of the course's leg scripts.
-2. **Delegation leaves 0.1** (R-SPT-31), to be designed on ACP v1's stable subagent sessions, which
-   forbid a client to prompt a child, unlike the Baton proposal.
-3. **Fail closed** when the journal cannot record (R-SPT-19), rather than run on unrecorded.
-4. **A permission request with nobody eligible** waits 600 seconds, then is rejected (R-SPT-12).
-   (The Baton proposal's decision left 5.)
-5. **Native transcripts** stay the embedding's to export at the end; the journal does not carry them.
-6. **The host witness** (comparing people's frames where the host forwards them with the journal's
+1. **A permission request with nobody eligible** waits `permission_wait_s` (default 600), then gets
+   the configured default (default reject), the Baton proposal's decision left 5 (R-SPT-12). Owned
+   by SPT-13, whose defaults the owner may change in review.
+2. **Native transcripts** stay the embedding's to export at the end; the journal does not carry
+   them. An embedding question, Fieldhouse's (R-FH-82).
+3. **The host witness** (comparing people's frames where a host forwards them with the journal's
    person inputs) is the embedding's, not Spotter's.
-7. **Which deterministic tools** matter first.
-8. **Upstream**: what to offer acp-mux's author, and in what order: the review found agent-output
-   handling worth raising with them privately before anything else (told to the owner directly).
+4. **Which deterministic tools** matter first, and so whether line-interactive mode is needed
+   early. Owned by SPT-8.
 
 ## Facts checked (2026-12-01)
 

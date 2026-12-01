@@ -41,3 +41,5 @@ Two steer clients answering at once; a view client answering; a cancel with a pe
 ## Status
 
 _filed 2026-12-01._
+
+_2026-12-01: owns SPEC §14 question 1 from SPT-2: permission_wait_s defaults to 600 and the default answer to reject; the owner may change them in this ticket's review._

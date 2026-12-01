@@ -1,10 +1,11 @@
 ---
 id: SPT-2
 title: SPT-2 — Adversarial review of SPEC.md, and the owner's answers to its open questions
-status: in-progress
+status: done
 depends_on: []
 description: "Review SPEC.md before any code ticket starts: independent reviewers look for contradictions, unstated assumptions, security holes in the transports, joins, masking and journal, and rules too vague to build; every finding is closed by an amendment or a reply, and the owner answers §14."
 assignee: Claude
+updated: 2026-12-01
 ---
 
 **Brief:** the owner, 2026-12-01 (in a Claude Code session): "I'd fork acp-mux as spotter ( with proper attribution, of course), add what we need, and release it. Under the same MIT license." and "Public is fine. acp-spotter Is a good name for disambiguating".
@@ -39,7 +40,7 @@ None: a review.
 ### Exit criteria
 
 - [x] Both reviews done, every finding closed.
-- [ ] §14 answered, each in §13.
+- [x] §14 answered, each in §13: the design questions answered by the owner on 2026-12-01; the four left have defaults and owning tickets (SPEC §14).
 - [x] The facts SPT-3 and SPT-4 rest on checked.
 
 ## Status
@@ -49,3 +50,5 @@ _filed 2026-12-01._
 _2026-12-01: claimed by Claude._
 
 _2026-12-01: both reviews done (A: 25 findings, B: 19 and seven false claims in §12); every finding closed by an amendment or a reply in docs/review/2026-12-01-spt-2.md; SPEC.md revised (R-SPT-26 to R-SPT-32 added, R-SPT-6's prompter withdrawn from 0.1, §12 rewritten); tickets rescoped and SPT-12 to SPT-15 filed; facts checked (socket stdio with claude-agent-acp 0.113.0, peer_cred across uids, ACP v2 Preview and v1 subagents). Left: the owner's answers to §14._
+
+_2026-12-01: the owner answered the review's design questions on 2026-12-01 (SPEC §13): the first prompt rides the launch; delegation leaves 0.1; fail closed; upstream told privately first. The rest moved to SPT-13, SPT-8 and the embedding (SPEC §14)._

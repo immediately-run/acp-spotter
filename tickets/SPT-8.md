@@ -40,3 +40,5 @@ A tool that prints to both streams and exits non-zero; a cancelled long-running 
 ## Status
 
 _filed 2026-12-01._
+
+_2026-12-01: owns SPEC §14 question 4 from SPT-2: which deterministic tools matter first, and so whether line-interactive mode is needed early; ask the owner before building beyond the one-shot adapter._
