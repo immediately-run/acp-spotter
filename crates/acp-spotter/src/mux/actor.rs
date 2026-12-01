@@ -37,6 +37,8 @@ const SESSION_BUSY_ERROR_CODE: i64 = -32001;
 /// (SPEC R-SPT-28; acp-mux answered `-32000`, which ACP uses for "authentication required").
 const METHOD_NOT_ROUTED_ERROR_CODE: i64 = -32601;
 const WS_CLOSE_AGENT_DEAD: u16 = 1011;
+/// The server is going away: the session was drained.
+const WS_CLOSE_DRAINED: u16 = 1001;
 const CANCEL_REQUEST_METHOD: &str = "$/cancel_request";
 
 pub enum MuxMsg {
@@ -55,6 +57,12 @@ pub enum MuxMsg {
     AgentStderrLine(Vec<u8>),
     AgentDied,
     ExtensionWake(Vec<u8>),
+    /// Drain the session (SPEC R-SPT-23): refuse new input, cancel what is pending, and end the
+    /// journal by `deadline`. `ack` gets the journal's last sequence number.
+    Drain {
+        deadline: Instant,
+        ack: oneshot::Sender<u64>,
+    },
     Snapshot {
         ack: oneshot::Sender<MuxSnapshot>,
     },
@@ -112,7 +120,9 @@ pub struct MuxOptions {
     /// What is masked before anything leaves (SPEC R-SPT-14; [SPT-5](../../../../tickets/SPT-5.md)).
     pub mask: Arc<MaskList>,
     pub replay_policy: ReplayTurns,
-    pub mux_ttl: Duration,
+    /// How long a session with no clients lives; `None`, as in launcher mode, for ever
+    /// (SPEC R-SPT-24).
+    pub mux_ttl: Option<Duration>,
     pub client_tool_policy: ClientToolPolicy,
     pub agent_cwd: String,
     pub replay_store: Option<Arc<ReplayStore>>,
@@ -177,6 +187,8 @@ pub struct MuxCore {
     pub(crate) pending_permissions: Vec<(Id, Bytes)>,
     pub(crate) agent_outbox: Vec<Vec<u8>>,
     pub(crate) self_tx: mpsc::Sender<MuxMsg>,
+    /// Set by `drain`: no client's input is taken any more (SPEC R-SPT-23).
+    draining: bool,
 }
 
 struct Mux {
@@ -216,6 +228,7 @@ impl MuxCore {
             journal: options.journal.clone(),
             agent_pending: HashMap::new(),
             pending_permissions: Vec::new(),
+            draining: false,
             agent_outbox: Vec::new(),
             self_tx,
         }
@@ -360,6 +373,19 @@ impl MuxCore {
                 return;
             }
         };
+        // A draining session takes no input (SPEC R-SPT-23): a request is refused, anything
+        // else dropped.
+        if self.draining {
+            if let Incoming::Request(req) = frame {
+                self.send_error_response(
+                    peer_id,
+                    req.id,
+                    crate::wire::ERR_NOT_PERMITTED,
+                    "the session is draining",
+                );
+            }
+            return;
+        }
         // A governed client's message passes the authority table first, and what goes on is the
         // table's rebuilt message, never the client's bytes ([SPT-4](../../../../tickets/SPT-4.md);
         // SPEC R-SPT-32).
@@ -698,6 +724,39 @@ impl MuxCore {
 
     pub(crate) fn journal_failure(&self) -> Option<String> {
         self.journal.as_ref().and_then(Journal::failure)
+    }
+
+    /// Start a drain (SPEC R-SPT-23): refuse new input, answer every pending permission request
+    /// `cancelled`, and cancel the prompt in flight. The run loop ends the session once the
+    /// prompt settles or the deadline passes.
+    fn begin_drain(&mut self) {
+        self.draining = true;
+        self.journal(kind::NOTE, None, None, json!({"note": "draining"}), true);
+        for (id, _) in std::mem::take(&mut self.pending_permissions) {
+            if let Some(state) = self.agent_pending.get_mut(&id) {
+                *state = AgentReqState::Consumed;
+            }
+            let answer = json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": {"outcome": "cancelled"}}});
+            self.journal(
+                kind::PERM_RESOLVED,
+                None,
+                None,
+                json!({"id": answer["id"], "result": answer["result"], "drain": true}),
+                true,
+            );
+            self.send_to_agent(answer.to_string().into_bytes(), None);
+        }
+        if self.prompt_in_flight.is_some()
+            && let Some(session) = self.canonical_session_id.clone()
+        {
+            let cancel = json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session}});
+            self.send_to_agent(cancel.to_string().into_bytes(), None);
+        }
+    }
+
+    /// The journal's last sequence number, 0 without a journal.
+    fn journal_seq(&self) -> u64 {
+        self.journal.as_ref().map_or(0, Journal::seq)
     }
 
     pub(crate) fn journal_end(&self, reason: &str) {
@@ -1242,10 +1301,24 @@ async fn run_mux(
     let ttl_sleep = sleep_until(parked_deadline);
     tokio::pin!(ttl_sleep);
     let mut ttl_active = false;
+    let mut drain: Option<(Instant, oneshot::Sender<u64>)> = None;
 
     loop {
-        if mux.core.subscribers.is_empty() && !ttl_active {
-            ttl_sleep.as_mut().reset(Instant::now() + mux_ttl);
+        // A drain ends the session once its prompt has settled, or at its deadline.
+        if let Some((deadline, _)) = &drain
+            && (mux.core.prompt_in_flight.is_none() || Instant::now() >= *deadline)
+        {
+            let (_, ack) = drain.take().expect("checked above");
+            finish_drain(&mut mux.core);
+            let _ = drain_agent_outbox(&mut mux.core, &mut agent).await;
+            let _ = ack.send(mux.core.journal_seq());
+            break;
+        }
+        if let Some(ttl) = mux_ttl
+            && mux.core.subscribers.is_empty()
+            && !ttl_active
+        {
+            ttl_sleep.as_mut().reset(Instant::now() + ttl);
             ttl_active = true;
         } else if !mux.core.subscribers.is_empty() && ttl_active {
             ttl_sleep.as_mut().reset(parked_deadline);
@@ -1255,8 +1328,12 @@ async fn run_mux(
         // Held stream text is released when due (SPEC R-SPT-14).
         let release_at = mux.core.masker.next_deadline();
         let release_sleep = sleep_until(release_at.map_or(parked_deadline, Instant::from_std));
+        let drain_sleep = sleep_until(drain.as_ref().map_or(parked_deadline, |(d, _)| *d));
 
         tokio::select! {
+            _ = drain_sleep, if drain.is_some() => {
+                tracing::warn!(mux = %mux.core.mux_id, "drain deadline reached with a prompt in flight");
+            }
             _ = release_sleep, if release_at.is_some() => {
                 mux.core.release_masked(&mut *mux.ext);
                 if let Err(err) = drain_agent_outbox(&mut mux.core, &mut agent).await {
@@ -1301,6 +1378,15 @@ async fn run_mux(
                     MuxMsg::ExtensionWake(payload) => {
                         mux.ext.on_wake(&mut MuxCtx::new(&mut mux.core), payload);
                     }
+                    MuxMsg::Drain { deadline, ack } => {
+                        if drain.is_none() {
+                            tracing::info!(mux = %mux.core.mux_id, "draining");
+                            mux.core.begin_drain();
+                            drain = Some((deadline, ack));
+                        } else {
+                            let _ = ack.send(mux.core.journal_seq());
+                        }
+                    }
                     MuxMsg::Snapshot { ack } => {
                         let _ = ack.send(mux.core.build_snapshot(&*mux.ext, ttl_active));
                     }
@@ -1325,6 +1411,13 @@ async fn run_mux(
     if let Err(err) = agent.shutdown(SHUTDOWN_TIMEOUT).await {
         tracing::warn!(error = %err, "agent shutdown failed");
     }
+}
+
+/// End a drained session: the journal's last record, then every client closed, which also tells
+/// the launch client to have its keeper stop the agent (SPEC R-SPT-23).
+fn finish_drain(core: &mut MuxCore) {
+    core.journal_end("drained");
+    core.close_all_subscribers(WS_CLOSE_DRAINED, "the session was drained");
 }
 
 async fn drain_agent_outbox(core: &mut MuxCore, agent: &mut AgentProcess) -> anyhow::Result<()> {
@@ -1546,7 +1639,7 @@ mod tests {
                     journal: None,
                     mask: Arc::new(MaskList::default()),
                     replay_policy: ReplayTurns::Unbounded,
-                    mux_ttl: Duration::from_secs(60),
+                    mux_ttl: Some(Duration::from_secs(60)),
                     client_tool_policy: ClientToolPolicy::default(),
                     agent_cwd: "/tmp".to_string(),
                     replay_store: None,
@@ -1571,6 +1664,63 @@ mod tests {
             panic!("expected frame");
         };
         serde_json::from_slice(&bytes).expect("json frame")
+    }
+
+    /// A launcher-mode session has no idle TTL: it outlives its last client (SPEC R-SPT-24); a
+    /// spawn-mode session with one ends.
+    #[tokio::test]
+    async fn only_a_session_with_a_ttl_ends_when_its_clients_leave() {
+        for (ttl, alive) in [(None, true), (Some(Duration::from_millis(200)), false)] {
+            let agent = AgentProcess::spawn("cat", &[], &[]).await.unwrap();
+            let (sub, _rx) = test_subscriber("p1");
+            let (handle, _actor) = spawn_mux_with_extension(
+                sub,
+                agent,
+                "mux1".to_string(),
+                MuxOptions {
+                    journal: None,
+                    mask: Arc::new(MaskList::default()),
+                    replay_policy: ReplayTurns::Unbounded,
+                    mux_ttl: ttl,
+                    client_tool_policy: ClientToolPolicy::default(),
+                    agent_cwd: "/tmp".to_string(),
+                    replay_store: None,
+                },
+                Box::new(NoopExtension),
+            );
+            handle
+                .tx
+                .send(MuxMsg::Detach {
+                    peer_id: "p1".to_string(),
+                })
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            assert_eq!(handle.is_alive(), alive, "ttl {ttl:?}");
+        }
+    }
+
+    #[test]
+    fn a_draining_session_refuses_every_input() {
+        let (mut inner, mut ext) = test_core();
+        let (sub, mut rx) = test_subscriber("p1");
+        inner.attach(&mut *ext, sub).unwrap();
+        inner.begin_drain();
+        inner.handle_inbound(
+            &mut *ext,
+            "p1",
+            br#"{"jsonrpc":"2.0","id":7,"method":"session/prompt","params":{"sessionId":"s","prompt":[]}}"#
+                .to_vec(),
+        );
+        let answer = recv_json(&mut rx);
+        assert_eq!(answer["id"], 7);
+        assert_eq!(answer["error"]["code"], crate::wire::ERR_NOT_PERMITTED);
+        inner.handle_inbound(
+            &mut *ext,
+            "p1",
+            br#"{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"s"}}"#.to_vec(),
+        );
+        assert!(inner.agent_outbox.is_empty(), "nothing reaches the agent");
     }
 
     #[test]

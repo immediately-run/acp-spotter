@@ -88,7 +88,7 @@ impl From<JsonRpcError> for ControlPlaneSessionListError {
 pub struct MuxRegistry {
     agent_cmd: Option<AgentCmd>,
     replay_policy: ReplayTurns,
-    mux_ttl: Duration,
+    mux_ttl: Option<Duration>,
     client_tool_policy: ClientToolPolicy,
     replay_store: Option<Arc<ReplayStore>>,
     extension_factory: Arc<dyn Fn() -> Box<dyn MuxExtension> + Send + Sync>,
@@ -100,9 +100,6 @@ pub struct MuxRegistry {
     /// is set when the agent is launched ([SPT-5](../../../../tickets/SPT-5.md)).
     mask: Arc<MaskList>,
 }
-
-/// Launcher mode keeps the session for as long as its agent runs (SPEC R-SPT-24): no idle TTL.
-const LAUNCHER_MUX_TTL: Duration = Duration::from_secs(10 * 365 * 24 * 60 * 60);
 
 impl MuxRegistry {
     pub fn new(
@@ -154,7 +151,7 @@ impl MuxRegistry {
         Arc::new(Self {
             agent_cmd,
             replay_policy,
-            mux_ttl,
+            mux_ttl: Some(mux_ttl),
             client_tool_policy,
             replay_store,
             extension_factory: Arc::new(extension_factory),
@@ -194,7 +191,8 @@ impl MuxRegistry {
         Arc::new(Self {
             agent_cmd: None,
             replay_policy: ReplayTurns::Unbounded,
-            mux_ttl: LAUNCHER_MUX_TTL,
+            // A launched session lives until it is drained or its agent ends (SPEC R-SPT-24).
+            mux_ttl: None,
             client_tool_policy,
             replay_store: None,
             extension_factory: Arc::new(|| Box::new(NoopExtension) as Box<dyn MuxExtension>),

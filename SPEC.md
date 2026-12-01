@@ -294,8 +294,9 @@ to run; it makes a session safe to share, as far as §12 says.
   configuration, new for every run; the server refuses a journal directory that already holds a
   segment. The chain is no signature: it lets a reader refuse a history that does not continue
   the one it holds, and check stored segments.
-- **R-SPT-19 (segments, budgets, failure).** `built` (SPT-6; draining is SPT-9's, and until
-  then failing closed ends the session at once) Records append to `<journal dir>/<NNNNNN>.jsonl`,
+- **R-SPT-19 (segments, budgets, failure).** `built` (SPT-6, SPT-9: failing closed ends the
+  session at once, every client closed and the keeper told to stop the agent; the server then stays
+  until the embedding drains it, which writes nothing more) Records append to `<journal dir>/<NNNNNN>.jsonl`,
   created exclusively at mode 0640, fsynced whenever a record is an input, resolves a permission
   request, carries a `stopReason`, or is `spotter.start`, `launch` or `spotter.end`. A segment
   rolls at 16 MiB; a segment once rolled is never written again. The journal holds an exclusive
@@ -333,12 +334,16 @@ to run; it makes a session safe to share, as far as §12 says.
 
 ## 9. Lifecycle
 
-- **R-SPT-23 (drain).** `planned` `acp-spotter drain [--within <s>]`, a client of the operator
+- **R-SPT-23 (drain).** `built` (SPT-9; dropping waiting prompts comes with SPT-7's queue) `acp-spotter drain [--within <s>]`, a client of the operator
   socket, sends `_spotter/drain`: the server refuses new input, answers pending permission requests
   `cancelled`, cancels the prompt in flight, drops waiting prompts, closes the agent's stdin, asks
   the keeper to stop the agent, writes `spotter.end` within the bound (default 5 seconds), releases
-  its lock and exits. Ending what is still running after that is the embedding's (§11).
-- **R-SPT-24 (a session lives with its server).** `partly` (SPT-3: no idle TTL in launcher mode) A client leaving never stops the session;
+  its lock and exits. The bound is at most 60 seconds. It answers `{"seq": n}`, the journal's last
+  record, once `spotter.end` is written; a drain before any launch ends the journal at once, and no
+  launch is accepted once a drain has begun. A prompt the agent does not settle by the bound does
+  not hold it: the journal ends anyway, with the cancel recorded. Ending what is still running after
+  that is the embedding's (§11).
+- **R-SPT-24 (a session lives with its server).** `built` (SPT-3, SPT-9) A client leaving never stops the session;
   in the launcher mode, the session ends at `drain`, at the agent's exit, or when the server exits.
   The server is never restarted into a session: the agent's stdio closes with it, and a new server
   refuses the old journal directory (R-SPT-18), so a restart is a new session with a new nonce.

@@ -188,6 +188,33 @@ fn foreground(control: UnixStream, handover: OwnedFd) -> Result<i32> {
     Ok(1)
 }
 
+/// Ask the server on its operator socket to drain (SPEC R-SPT-23); returns the journal's last
+/// sequence number once `spotter.end` is written.
+pub fn drain(socket: &std::path::Path, within: f64) -> Result<u64> {
+    let mut stream =
+        UnixStream::connect(socket).with_context(|| format!("connect {}", socket.display()))?;
+    // The server answers within the bound; allow it a margin before giving up.
+    stream.set_read_timeout(Some(std::time::Duration::from_secs_f64(
+        within.clamp(0.1, 60.0) + 5.0,
+    )))?;
+    writeln!(
+        stream,
+        "{}",
+        wire::request(1, wire::DRAIN, json!({"within": within}))
+    )?;
+    let mut line = String::new();
+    BufReader::new(&stream)
+        .read_line(&mut line)
+        .context("read the server's answer")?;
+    let reply: Value = serde_json::from_str(&line).context("the server's answer is not JSON")?;
+    if let Some(err) = reply.get("error") {
+        bail!("the server refused: {}", err["message"]);
+    }
+    reply["result"]["seq"]
+        .as_u64()
+        .context("the server's answer has no seq")
+}
+
 /// The agent's pid, for the signal handlers.
 static AGENT_PID: AtomicI32 = AtomicI32::new(0);
 
