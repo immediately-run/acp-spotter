@@ -6,8 +6,10 @@ use acp_spotter::agent_config;
 use acp_spotter::cli::{self, Command};
 use acp_spotter::config::LauncherConfig;
 use acp_spotter::join::JoinVerifier;
+use acp_spotter::journal::{self, Journal};
 use acp_spotter::launch;
 use acp_spotter::launcher::Launcher;
+use acp_spotter::mask::MaskList;
 use acp_spotter::mux::MuxRegistry;
 use acp_spotter::server;
 use anyhow::{Context, Result};
@@ -50,6 +52,33 @@ fn main() -> Result<()> {
                 }
             }
         }
+        Some(Command::Follow { dir, from, expect }) => {
+            let expect = parse_hash(expect.as_deref())?;
+            let stdout = std::io::stdout();
+            let mut out = stdout.lock();
+            match journal::follow(&dir, from, expect, &mut out) {
+                Ok(()) => Ok(()),
+                Err(err) => {
+                    eprintln!("acp-spotter follow: {err:#}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Some(Command::JournalVerify { dir, h0 }) => {
+            match journal::verify(&dir, parse_hash(h0.as_deref())?) {
+                Ok((records, ended)) => {
+                    println!(
+                        "{records} records, chain intact{}",
+                        if ended { ", ended" } else { ", not ended" }
+                    );
+                    Ok(())
+                }
+                Err(err) => {
+                    eprintln!("acp-spotter journal-verify: {err:#}");
+                    std::process::exit(1);
+                }
+            }
+        }
         Some(Command::Serve { config, log_level }) => {
             init_logging(log_level);
             runtime()?.block_on(serve_launcher(config))
@@ -63,6 +92,15 @@ fn main() -> Result<()> {
             runtime()?.block_on(serve_spawn_mode(cli))
         }
     }
+}
+
+fn parse_hash(text: Option<&str>) -> Result<Option<[u8; 32]>> {
+    text.map(|t| {
+        journal::unhex(t)
+            .and_then(|b| <[u8; 32]>::try_from(b).ok())
+            .ok_or_else(|| anyhow::anyhow!("a hash is 64 hex digits"))
+    })
+    .transpose()
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime> {
@@ -109,7 +147,36 @@ async fn serve_launcher(path: std::path::PathBuf) -> Result<()> {
         .await
         .with_context(|| format!("bind {}", config.listen))?;
     tracing::info!(addr = %config.listen, mux = %config.mux_id, boundary = config.boundary, "acp-spotter serving in launcher mode");
-    let launcher = Launcher::new(Arc::clone(&config), registry);
+    // The journal, before anything else happens (SPEC §7): its first record says what this run is.
+    let nonce = journal::unhex(&config.nonce).context("nonce")?;
+    let config_bytes = std::fs::read(&path).context("read the configuration again")?;
+    let journal = Journal::create(
+        &config.journal_dir,
+        &config.mux_id,
+        &nonce,
+        Arc::new(MaskList::new(
+            &config.masking.literals,
+            &config.masking.bearer_prefixes,
+        )),
+    )?;
+    journal.set_caps(config.journal_cap_bytes, config.stderr_cap_bytes);
+    journal.record(
+        journal::kind::START,
+        None,
+        None,
+        serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "mux": config.mux_id,
+            "nonce": config.nonce,
+            "configSha256": journal::hex(&<sha2::Sha256 as sha2::Digest>::digest(&config_bytes)),
+            "uid": euid,
+            "agentUid": config.agent_uid,
+            "operatorUids": config.operator_uids,
+            "boundary": config.boundary,
+        }),
+        true,
+    )?;
+    let launcher = Launcher::new(Arc::clone(&config), registry, journal);
     tokio::select! {
         r = axum::serve(listener, app) => r.context("http listener")?,
         r = launcher.serve() => r?,

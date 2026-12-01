@@ -194,7 +194,7 @@ impl MaskList {
     }
 
     /// Every string leaf and object key of `value`, masked whole, except the id fields.
-    fn mask_value(&self, value: &mut Value, count: &mut usize) {
+    pub(crate) fn mask_value(&self, value: &mut Value, count: &mut usize) {
         match value {
             Value::String(s) => {
                 let (masked, n) = self.mask_whole(s);

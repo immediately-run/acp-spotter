@@ -36,7 +36,7 @@ See [SPEC.md](SPEC.md) for the rules and their status. In short:
   on their own transport, and the journal records which.
 - **Masking before fan-out** (built, SPT-5). Secret values and patterns are masked as
   one stream per session, before any client, replay or journal sees them.
-- **The journal.** An ordered, hash-chained record of every message in and out,
+- **The journal** (built, SPT-6). An ordered, hash-chained record of every message in and out,
   in create-only segments, that a host follows with `acp-spotter follow` and resumes
   from any sequence number.
 - **Attaching to an agent it did not start** (built, SPT-3: `acp-spotter serve

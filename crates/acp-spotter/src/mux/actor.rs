@@ -20,6 +20,7 @@ use crate::cli::{ClientToolMode, ClientToolPolicy, ReplayTurns};
 use crate::extension::{
     Disposition, MuxCtx, MuxExtension, NoopExtension, NotifyDisposition, ResolvedBy,
 };
+use crate::journal::{By, Journal, kind};
 use crate::jsonrpc::{
     Id, Incoming, IncomingNotification, IncomingRequest, IncomingResponse, JsonRpcError,
     JsonRpcVersion,
@@ -106,6 +107,8 @@ impl MuxHandle {
 
 #[derive(Debug, Clone)]
 pub struct MuxOptions {
+    /// The journal (SPEC §7): every message in and out, recorded once, in launcher mode.
+    pub journal: Option<Journal>,
     /// What is masked before anything leaves (SPEC R-SPT-14; [SPT-5](../../../../tickets/SPT-5.md)).
     pub mask: Arc<MaskList>,
     pub replay_policy: ReplayTurns,
@@ -168,6 +171,8 @@ pub struct MuxCore {
     pub(crate) prompt_in_flight: Option<u64>,
     client_tool_policy: ClientToolPolicy,
     masker: Masker,
+    /// The session's journal, in launcher mode ([SPT-6](../../../../tickets/SPT-6.md)).
+    journal: Option<Journal>,
     agent_pending: HashMap<Id, AgentReqState>,
     pub(crate) pending_permissions: Vec<(Id, Bytes)>,
     pub(crate) agent_outbox: Vec<Vec<u8>>,
@@ -208,6 +213,7 @@ impl MuxCore {
             prompt_in_flight: None,
             client_tool_policy: options.client_tool_policy,
             masker: Masker::new(Arc::clone(&options.mask)),
+            journal: options.journal.clone(),
             agent_pending: HashMap::new(),
             pending_permissions: Vec::new(),
             agent_outbox: Vec::new(),
@@ -241,7 +247,16 @@ impl MuxCore {
             suppress_legacy_replay,
             "subscriber joined mux",
         );
+        let role = subscriber.role.clone();
         self.subscribers.insert(peer_id.clone(), subscriber);
+        let by = self.by_for(Some(&peer_id));
+        self.journal(
+            kind::CONN_OPEN,
+            None,
+            by.as_ref(),
+            json!({"mode": role}),
+            true,
+        );
         ext.on_subscriber_attached(&mut MuxCtx::new(self), &peer_id);
         if let Some(outbound) = self
             .subscribers
@@ -270,7 +285,9 @@ impl MuxCore {
     }
 
     fn detach(&mut self, ext: &mut dyn MuxExtension, peer_id: &str) {
+        let by = self.by_for(Some(peer_id));
         if self.subscribers.remove(peer_id).is_some() {
+            self.journal(kind::CONN_CLOSE, None, by.as_ref(), json!({}), true);
             tracing::info!(mux = %self.mux_id, %peer_id, "subscriber detached");
             ext.on_subscriber_detached(&mut MuxCtx::new(self), peer_id);
         }
@@ -392,14 +409,14 @@ impl MuxCore {
         match notif.method.as_str() {
             CANCEL_REQUEST_METHOD => {
                 if let Some(bytes) = self.handle_subscriber_cancel(peer_id, notif) {
-                    self.agent_outbox.push(bytes);
+                    self.send_to_agent(bytes, Some(peer_id));
                 }
             }
             _ => {
                 let disposition =
                     ext.on_subscriber_notification(&mut MuxCtx::new(self), peer_id, &notif);
                 if matches!(disposition, NotifyDisposition::Passthrough) {
-                    self.agent_outbox.push(bytes);
+                    self.send_to_agent(bytes, Some(peer_id));
                 }
             }
         }
@@ -460,7 +477,15 @@ impl MuxCore {
                     ResolvedBy::Peer(peer_id.to_string()),
                     Some(&resp),
                 );
-                self.agent_outbox.push(bytes);
+                let by = self.by_for(Some(peer_id));
+                self.journal(
+                    kind::PERM_RESOLVED,
+                    None,
+                    by.as_ref(),
+                    json!({"id": resp.id, "result": resp.result}),
+                    false,
+                );
+                self.send_to_agent(bytes, Some(peer_id));
             }
             Some(false) => {
                 tracing::debug!(
@@ -475,7 +500,7 @@ impl MuxCore {
             None if governed => {
                 tracing::info!(mux = %self.mux_id, %peer_id, id = ?resp.id, "response to no pending agent request; dropped");
             }
-            None => self.agent_outbox.push(bytes),
+            None => self.send_to_agent(bytes, Some(peer_id)),
         }
     }
 
@@ -554,7 +579,7 @@ impl MuxCore {
         if is_prompt {
             self.prompt_in_flight = Some(mux_id);
         }
-        self.agent_outbox.push(bytes);
+        self.send_to_agent(bytes, Some(peer_id));
         ext.on_request_forwarded(&mut MuxCtx::new(self), peer_id, mux_id, &req);
     }
 
@@ -579,6 +604,17 @@ impl MuxCore {
     }
 
     fn dispatch_agent_frame(&mut self, ext: &mut dyn MuxExtension, frame: Incoming, len: usize) {
+        if self.journal.is_some() {
+            let m = serde_json::to_value(match &frame {
+                Incoming::Request(r) => serde_json::to_value(r).unwrap_or(Value::Null),
+                Incoming::Notification(n) => serde_json::to_value(n).unwrap_or(Value::Null),
+                Incoming::Response(r) => serde_json::to_value(r).unwrap_or(Value::Null),
+            })
+            .unwrap_or(Value::Null);
+            let session = session_id_of(&m);
+            // Masked already by the masker (SPEC R-SPT-14).
+            self.journal(kind::ACP_OUT, session.as_deref(), None, m, true);
+        }
         match frame {
             Incoming::Notification(notif) => {
                 if notif.method == CANCEL_REQUEST_METHOD {
@@ -624,6 +660,70 @@ impl MuxCore {
         }
     }
 
+    /// Who a peer is, as the journal records it (SPEC R-SPT-17).
+    fn by_for(&self, peer_id: Option<&str>) -> Option<By> {
+        let peer_id = peer_id?;
+        let authority = self
+            .subscribers
+            .get(peer_id)
+            .and_then(|s| s.authority.clone());
+        Some(match authority {
+            Some(who) => By {
+                class: match who.class {
+                    crate::authority::AuthorClass::Operator => "operator",
+                    crate::authority::AuthorClass::Person => "person",
+                    crate::authority::AuthorClass::Local => "local",
+                },
+                sub: who.sub.clone(),
+                conn: peer_id.to_string(),
+                pid: None,
+            },
+            // The server's own launch client sends the launch's first prompt, which repository
+            // code wrote: `local`, a claim (SPEC R-SPT-4).
+            None if peer_id == crate::launcher::LAUNCH_PEER_ID => By {
+                class: "local",
+                sub: "leg-script".to_string(),
+                conn: peer_id.to_string(),
+                pid: None,
+            },
+            None => By {
+                class: "person",
+                sub: peer_id.to_string(),
+                conn: peer_id.to_string(),
+                pid: None,
+            },
+        })
+    }
+
+    /// Record a message in the journal, if there is one. A failed journal is noticed by the run
+    /// loop, which fails the session closed (SPEC R-SPT-19).
+    fn journal(&self, kind: &str, session: Option<&str>, by: Option<&By>, m: Value, masked: bool) {
+        if let Some(j) = &self.journal
+            && let Err(err) = j.record(kind, session, by, m, masked)
+        {
+            tracing::error!(mux = %self.mux_id, error = %err, "journal write failed");
+        }
+    }
+
+    pub(crate) fn journal_failure(&self) -> Option<String> {
+        self.journal.as_ref().and_then(Journal::failure)
+    }
+
+    pub(crate) fn journal_end(&self, reason: &str) {
+        self.journal(kind::END, None, None, json!({"reason": reason}), true);
+    }
+
+    /// Everything toward the agent passes here, so the journal records each with its author.
+    pub(crate) fn send_to_agent(&mut self, bytes: Vec<u8>, peer_id: Option<&str>) {
+        if self.journal.is_some() {
+            let m: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            let session = session_id_of(&m);
+            let by = self.by_for(peer_id);
+            self.journal(kind::ACP_IN, session.as_deref(), by.as_ref(), m, false);
+        }
+        self.agent_outbox.push(bytes);
+    }
+
     /// Release held stream text that is due (SPEC R-SPT-14).
     pub(crate) fn release_masked(&mut self, ext: &mut dyn MuxExtension) {
         for frame in self.masker.release_due(std::time::Instant::now()) {
@@ -636,6 +736,13 @@ impl MuxCore {
     /// masked `note` (SPT-6).
     fn refuse_agent_line(&self, len: usize, reason: &str) {
         tracing::warn!(mux = %self.mux_id, bytes = len, reason, "agent line refused; not forwarded");
+        self.journal(
+            kind::NOTE,
+            None,
+            None,
+            json!({"refused": reason, "bytes": len}),
+            false,
+        );
     }
 
     /// An agent request reaches clients only if it is `session/request_permission`, or a client
@@ -652,8 +759,7 @@ impl MuxCore {
                 id = ?req.id,
                 "agent request not routed; answered method not found",
             );
-            self.agent_outbox
-                .push(build_method_not_routed_response(req.id, &req.method));
+            self.send_to_agent(build_method_not_routed_response(req.id, &req.method), None);
             return;
         }
 
@@ -1071,7 +1177,7 @@ impl MuxCore {
             },
         );
         self.prompt_in_flight = Some(mux_id);
-        self.agent_outbox.push(bytes);
+        self.send_to_agent(bytes, Some(peer_id));
         Some(mux_id)
     }
 }
@@ -1169,6 +1275,7 @@ async fn run_mux(
             }
             _ = &mut ttl_sleep, if ttl_active => {
                 tracing::info!(mux = %mux.core.mux_id, "mux ttl expired; shutting down");
+                mux.core.journal_end("idle");
                 break;
             }
             msg = rx.recv() => {
@@ -1191,9 +1298,12 @@ async fn run_mux(
                     MuxMsg::AgentStderrLine(line) => {
                         let text = String::from_utf8_lossy(&line);
                         tracing::debug!(target: "agent_stderr", mux = %mux.core.mux_id, line = %text);
+                        mux.core.journal(kind::AGENT_STDERR, None, None, json!({"text": text}), false);
                     }
                     MuxMsg::AgentDied => {
                         tracing::warn!(mux = %mux.core.mux_id, "agent subprocess exited");
+                        mux.core.journal(kind::AGENT_EOF, None, None, json!({}), true);
+                        mux.core.journal_end("the agent closed its stdio");
                         mux.core.close_all_subscribers(WS_CLOSE_AGENT_DEAD, "agent subprocess exited");
                         break;
                     }
@@ -1204,9 +1314,17 @@ async fn run_mux(
                         let _ = ack.send(mux.core.build_snapshot(&*mux.ext, ttl_active));
                     }
                 }
+                // A session that cannot be recorded does not go on unrecorded (SPEC R-SPT-19).
+                if let Some(why) = mux.core.journal_failure() {
+                    tracing::error!(mux = %mux.core.mux_id, %why, "journal failed; failing the session closed");
+                    mux.core.agent_outbox.clear();
+                    mux.core.close_all_subscribers(WS_CLOSE_AGENT_DEAD, "the session could not be recorded");
+                    break;
+                }
                 if let Err(err) = drain_agent_outbox(&mut mux.core, &mut agent).await {
                     tracing::error!(mux = %mux.core.mux_id, error = %err, "agent stdin write failed");
                     mux.core.close_all_subscribers(WS_CLOSE_AGENT_DEAD, "agent stdin write failed");
+                    mux.core.journal_end("agent stdin write failed");
                     return;
                 }
             }
@@ -1416,6 +1534,14 @@ fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
     (year, month as u32, day as u32)
 }
 
+/// A message's `params.sessionId`, if it names one.
+fn session_id_of(m: &Value) -> Option<String> {
+    m.get("params")
+        .and_then(|p| p.get("sessionId"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1426,6 +1552,7 @@ mod tests {
             MuxCore::new(
                 "mux1".to_string(),
                 MuxOptions {
+                    journal: None,
                     mask: Arc::new(MaskList::default()),
                     replay_policy: ReplayTurns::Unbounded,
                     mux_ttl: Duration::from_secs(60),

@@ -93,7 +93,7 @@ impl<'a> MuxCtx<'a> {
     pub fn send_to_agent(&mut self, acp_frame: Vec<u8>) {
         match Incoming::parse(&acp_frame) {
             Ok(Incoming::Request(_)) | Ok(Incoming::Notification(_)) => {
-                self.core.agent_outbox.push(acp_frame);
+                self.core.send_to_agent(acp_frame, None);
             }
             Ok(Incoming::Response(_)) => {
                 tracing::debug!("extension attempted to send JSON-RPC response to agent; dropping");

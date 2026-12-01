@@ -407,7 +407,7 @@ fn a_peer_with_another_uid_is_refused() {
     std::fs::set_permissions(server.local(), std::fs::Permissions::from_mode(0o666)).unwrap();
     let launch = json!({"jsonrpc": "2.0", "id": 1, "method": "_spotter/launch",
         "params": {"argv": ["x"], "cwd": "/", "env": {}}});
-    let script = "import socket,sys\ns=socket.socket(socket.AF_UNIX)\ns.connect(sys.argv[1])\ns.sendall(sys.argv[2].encode()+b'\\n')\ntry:\n    data=s.recv(4096)\nexcept ConnectionResetError:\n    data=b''\nsys.stdout.write(repr(data))";
+    let script = "import socket,sys\ns=socket.socket(socket.AF_UNIX)\ns.connect(sys.argv[1])\ntry:\n    s.sendall(sys.argv[2].encode()+b'\\n')\n    data=s.recv(4096)\nexcept (ConnectionResetError, BrokenPipeError):\n    data=b''\nsys.stdout.write(repr(data))";
     let out = Command::new("setpriv")
         .args([
             "--reuid=65534",
@@ -422,8 +422,9 @@ fn a_peer_with_another_uid_is_refused() {
         .arg(launch.to_string())
         .output()
         .unwrap();
-    // Connected, then closed with no answer (an EOF, or a reset since the line went unread): the
-    // server never reads a byte from another uid.
+    // Connected, then closed with no answer (an EOF, or a reset or broken pipe on either side of
+    // the line, since the server drops the connection unread): it never reads a byte from
+    // another uid.
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
         "b''",
@@ -587,4 +588,101 @@ fn a_configured_literal_is_masked_whatever_variable_holds_it() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&out.stdout), "before *** after");
+}
+
+#[test]
+fn the_journal_records_the_session_and_a_follower_reads_it_live() {
+    let server = Server::start("journal");
+    let journal = server.dir.join("journal");
+    // A host's follower, started before the launch: it waits for records, then streams them.
+    let follower = Command::new(spotter())
+        .args(["follow", "--dir"])
+        .arg(&journal)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    server.open_launch_window();
+    let out = run(server.launch(
+        Some("echo it"),
+        &[
+            ("DEPLOY_TOKEN", "value-of-the-deploy-token"),
+            ("MOCK_ACP_ECHO_ENV", "DEPLOY_TOKEN"),
+            ("MOCK_ACP_EXIT_AFTER_PROMPT", "1"),
+        ],
+    ));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // The agent exits after its prompt: the session ends, `spotter.end` is written, and the
+    // follower exits with everything it read.
+    let mut follower = follower;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while follower.try_wait().unwrap().is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "the follower did not see the session end"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let followed = follower.wait_with_output().unwrap();
+    assert!(
+        followed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&followed.stderr)
+    );
+    let text = String::from_utf8(followed.stdout).unwrap();
+    assert!(
+        !text.contains("value-of-the-deploy-token"),
+        "a secret reached the journal"
+    );
+    let records: Vec<Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let kinds: Vec<&str> = records.iter().map(|r| r["k"].as_str().unwrap()).collect();
+    assert_eq!(kinds.first(), Some(&"spotter.start"));
+    assert_eq!(kinds.last(), Some(&"spotter.end"));
+    for want in ["launch", "conn.open", "acp.in", "acp.out", "agent.eof"] {
+        assert!(kinds.contains(&want), "no {want} in {kinds:?}");
+    }
+    // The first prompt is the launch's, attributed `local`, a claim.
+    let prompt = records
+        .iter()
+        .find(|r| r["k"] == "acp.in" && r["m"]["method"] == "session/prompt")
+        .expect("the first prompt is recorded");
+    assert_eq!(prompt["by"]["class"], "local");
+    assert_eq!(prompt["by"]["sub"], "leg-script");
+    // The agent's answer is recorded masked.
+    assert!(
+        records
+            .iter()
+            .any(|r| r["k"] == "acp.out" && r.to_string().contains("***"))
+    );
+
+    // The host's own check: h_0 from the run's mux id and nonce, which the host knows.
+    let h0 = acp_spotter::journal::hex(&acp_spotter::journal::h0("leg-1", &[0xab; 32]));
+    let verified = Command::new(spotter())
+        .args(["journal-verify", "--dir"])
+        .arg(&journal)
+        .args(["--h0", &h0])
+        .output()
+        .unwrap();
+    assert!(
+        verified.status.success(),
+        "{}",
+        String::from_utf8_lossy(&verified.stderr)
+    );
+    assert!(String::from_utf8_lossy(&verified.stdout).contains("chain intact, ended"));
+    let wrong = Command::new(spotter())
+        .args(["journal-verify", "--dir"])
+        .arg(&journal)
+        .args(["--h0", &"00".repeat(32)])
+        .output()
+        .unwrap();
+    assert!(!wrong.status.success(), "another run's h_0 must not verify");
 }

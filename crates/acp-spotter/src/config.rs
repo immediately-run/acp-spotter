@@ -60,6 +60,19 @@ pub struct LauncherConfig {
     /// `_`-extension notifications from the agent that may reach clients (SPEC R-SPT-12).
     #[serde(default)]
     pub allowed_extension_notifications: Vec<String>,
+    /// The journal's cap, and agent stderr's budget within it (SPEC R-SPT-19).
+    #[serde(default = "default_journal_cap")]
+    pub journal_cap_bytes: u64,
+    #[serde(default = "default_stderr_cap")]
+    pub stderr_cap_bytes: u64,
+}
+
+fn default_journal_cap() -> u64 {
+    crate::journal::DEFAULT_TOTAL_CAP
+}
+
+fn default_stderr_cap() -> u64 {
+    crate::journal::DEFAULT_STDERR_CAP
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -301,6 +314,8 @@ mod tests {
             steer_modes: vec![],
             steer_config_options: vec![],
             allowed_extension_notifications: vec![],
+            journal_cap_bytes: crate::journal::DEFAULT_TOTAL_CAP,
+            stderr_cap_bytes: crate::journal::DEFAULT_STDERR_CAP,
         }
     }
 

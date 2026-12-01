@@ -54,7 +54,7 @@ to run; it makes a session safe to share, as far as §12 says.
   acp-mux's spawn mode (`--agent`, `--agent-cmd`, and `/acp/sessions`, which spawns an agent per
   request) is for local use only; the server refuses to start with it and the launcher mode
   together (R-SPT-26).
-- **R-SPT-2 (its own user, its own directories).** `partly` (SPT-3: non-dumpable, the directory checks; `spotter.start` waits for the journal, SPT-6) Where the configuration asks for the
+- **R-SPT-2 (its own user, its own directories).** `built` (SPT-3, SPT-6; the users are the embedding's) Where the configuration asks for the
   boundary (`boundary = true`), the server runs as a user of its own (`spotter`) that no agent
   runs as: no sudo, no capabilities, no setuid helpers. It sets itself non-dumpable at start
   (`prctl(PR_SET_DUMPABLE, 0)`). Its runtime directory and journal directory are created by root
@@ -93,7 +93,7 @@ to run; it makes a session safe to share, as far as §12 says.
   `launch` writes to its stdout, exiting with R-SPT-6's status. After that, the session accepts no
   `local` prompt (§5). So the only `local` input that can ever steer the session is the one the
   launching process supplied, on its own connection.
-- **R-SPT-5 (observed and claimed).** `partly` (SPT-3: the keeper sends only secret-named entries and reports its claims; the journal's kinds wait for SPT-6) What the server observes: every byte on the
+- **R-SPT-5 (observed and claimed).** `built` (SPT-3, SPT-6: the keeper sends only secret-named entries; its claims are journalled marked `claimed`) What the server observes: every byte on the
   connections, every ACP message, each connection's open and close, and each peer's uid and pid.
   What the keeper tells it: argv, cwd, the agent's pid and exit status. The journal keeps them
   apart (`agent.eof`, observed; `agent.exit`, claimed). The keeper sends only the environment
@@ -177,7 +177,8 @@ to run; it makes a session safe to share, as far as §12 says.
     agent's `$/cancel_request` for one of its own requests, a `session/request_permission`
     request, a response to a request the server sent, or a `_spotter/*`-free `_`-extension
     notification the configuration allows. Anything else, a line that does not parse included, is
-    never sent to a client or replayed; it is journalled as a masked, cut `note`. An agent request
+    never sent to a client or replayed; it is journalled as a `note` with the reason and its length,
+    not its content, which masking cannot vouch for (`built`, SPT-6). An agent request
     not on the list is answered `-32601` by the server.
   - **The server's encoding, never the agent's bytes** (`built`). What a client receives from the
     agent is the server's serialization of what it parsed, so a duplicate key or another parser
@@ -256,12 +257,12 @@ to run; it makes a session safe to share, as far as §12 says.
 
 ## 7. The journal
 
-- **R-SPT-16 (one journal, recorded once, the replay's source).** `planned` The server writes one
+- **R-SPT-16 (one journal, recorded once, the replay's source).** `partly` (SPT-6: one journal, each message once; the replay read from it is SPT-17) The server writes one
   journal for its session. Each message is recorded once, at the server's edge: fan-out copies
   and replays are not recorded again. A joining client's replay is read from it: the session's
   `acp.out` notifications, the echoes and `_spotter/input`s, and the agent requests still pending
   that the client may answer. It replaces acp-mux's replay store and in-memory replay buffer.
-- **R-SPT-17 (the record).** `planned` One JSON object per line, at most 1 MiB:
+- **R-SPT-17 (the record).** `built` (SPT-6; `queue` with SPT-7) One JSON object per line, at most 1 MiB:
   `{"v":1,"seq":n,"t":<RFC 3339>,"s":<session id or "-">,"k":<kind>,"by":<author or null>,"m":<message>,"h":<hex>}`.
   `seq` counts from 1 with no gaps; `t` orders records for a reader and binds nothing. `acp.in` is
   a message toward the agent and `acp.out` one from it. Kinds: `spotter.start` (versions, the
@@ -269,25 +270,33 @@ to run; it makes a session safe to share, as far as §12 says.
   `launch`, `agent.stderr`, `agent.eof`, `agent.exit`, `acp.in`, `acp.out`, `conn.open`,
   `conn.close`, `perm.resolved`, `queue`, `note`. `by` is `{"class": "operator"|"person"|"local",
   "sub": …, "conn": n, "pid": n}` on every input (`pid` for `local` only). A string leaf over 64 KiB
-  is cut to its first and last 32 KiB with `{"cut": {"len": <bytes>, "sha256": <hex>}}` beside
-  it. Inputs, permission requests, and a tool call's `title` and `rawInput` are cut last, only to
-  keep the record under 1 MiB.
-- **R-SPT-18 (the chain).** `planned` The server writes each record as the bytes `P` of the object
-  without `h`, then `,"h":"<hex>"}` and a newline. `h = sha256(h_prev ‖ P)`, `h_prev` the previous
-  record's 32-byte digest. `h_0 = sha256("acp-spotter/1" ‖ u32be(len(mux)) ‖ mux ‖
-  u32be(len(nonce)) ‖ nonce)`. The nonce is 32 random bytes from the embedding, hex in the
+  is cut to its first and last 32 KiB around `…`, and the record gains `"cut": [{"path": <JSON
+  pointer from "/m">, "len": <bytes>, "sha256": <hex of the whole leaf>}]`. While the record is still
+  over 1 MiB, leaves over 4 KiB, then over 256 bytes, are cut the same way; past that, `m` is
+  replaced by `{"cut": "record over 1 MiB"}` with one `cut` entry for the whole of it. A record is
+  an input or an output, never both, so an input is never cut to keep an output.
+- **R-SPT-18 (the chain).** `built` (SPT-6) The server writes each record as the bytes `P`, the
+  object's text without `h` and without its closing brace, then `,"h":"<hex>"}` and a newline.
+  `h = sha256(h_prev ‖ P)`, `h_prev` the previous record's 32-byte digest. `h_0 =
+  sha256("acp-spotter/1" ‖ u32be(len(mux)) ‖ mux ‖ u32be(len(nonce)) ‖ nonce)`, the nonce its 32
+  raw bytes, not its hex. The nonce is 32 random bytes from the embedding, hex in the
   configuration, new for every run; the server refuses a journal directory that already holds a
   segment. The chain is no signature: it lets a reader refuse a history that does not continue
   the one it holds, and check stored segments.
-- **R-SPT-19 (segments, budgets, failure).** `planned` Records append to
-  `<journal dir>/<NNNNNN>.jsonl`, fsynced whenever a record settles a prompt, resolves a
-  permission request, or is an input. A segment rolls at 16 MiB; a segment once rolled is never
-  written again. The journal holds a write lock on its directory while the server runs. The
-  journal's total is capped (default 512 MiB), and `agent.stderr` has its own budget (default
-  16 MiB). **When the cap is reached or a write fails, the server fails closed** (the owner, 2026-12-01): it stops
+- **R-SPT-19 (segments, budgets, failure).** `built` (SPT-6; draining is SPT-9's, and until
+  then failing closed ends the session at once) Records append to `<journal dir>/<NNNNNN>.jsonl`,
+  created exclusively at mode 0640, fsynced whenever a record is an input, resolves a permission
+  request, carries a `stopReason`, or is `spotter.start`, `launch` or `spotter.end`. A segment
+  rolls at 16 MiB; a segment once rolled is never written again. The journal holds an exclusive
+  `flock` on `<journal dir>/.lock` while the server runs. The journal's total is capped
+  (`journal_cap_bytes`, default 512 MiB), and `agent.stderr` has its own budget within it
+  (`stderr_cap_bytes`, default 16 MiB), past which stderr is no longer recorded and one `note`
+  says so. **When the cap is reached or a write fails, the server fails closed** (the owner, 2026-12-01): it stops
   forwarding in both directions, writes a `note` if it can, and drains (R-SPT-23). A session that
   cannot be recorded does not go on unrecorded.
-- **R-SPT-20 (the follower).** `planned` `acp-spotter follow --from <seq> --expect <h>` runs as a
+- **R-SPT-20 (the follower).** `built` (SPT-6: `acp-spotter follow --dir <dir> [--from <seq>]
+  [--expect <hex>]`, and `acp-spotter journal-verify --dir <dir> [--h0 <hex>]` for a whole
+  journal; the reader user and group are the embedding's) `acp-spotter follow --from <seq> --expect <h>` runs as a
   user in group `spotter-read` (the journal directory is mode 0750, group `spotter-read`), never
   root and never the agent's user. It writes records from `seq` on to its stdout, verifies every
   record's chain as it goes, and exits 0 after `spotter.end`. It exits non-zero, having written

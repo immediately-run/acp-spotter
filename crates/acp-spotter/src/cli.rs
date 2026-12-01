@@ -206,4 +206,27 @@ pub enum Command {
         #[arg(last = true, required = true, value_name = "AGENT")]
         argv: Vec<String>,
     },
+    /// Stream the journal's records from `--from` on to stdout, verifying every one, until
+    /// `spotter.end` (SPEC R-SPT-20). Exits non-zero, writing nothing more, on a record that does
+    /// not chain, or when the server is gone without `spotter.end`.
+    Follow {
+        /// The journal directory.
+        #[arg(long, value_name = "DIR")]
+        dir: PathBuf,
+        /// The first record to write (1 for the whole journal).
+        #[arg(long, default_value_t = 1)]
+        from: u64,
+        /// The hash (hex) of record `from - 1`, or of `h_0` when `--from 1`: the history the
+        /// follower already holds. Without it, `h_0` comes from the journal's own first record.
+        #[arg(long, value_name = "HEX")]
+        expect: Option<String>,
+    },
+    /// Check a journal's whole chain; print its record count and whether it ended.
+    JournalVerify {
+        #[arg(long, value_name = "DIR")]
+        dir: PathBuf,
+        /// `h_0` in hex, computed by the reader from the run's mux id and nonce.
+        #[arg(long, value_name = "HEX")]
+        h0: Option<String>,
+    },
 }

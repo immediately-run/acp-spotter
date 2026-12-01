@@ -12,6 +12,7 @@ use tokio::time::timeout;
 use crate::agent::process::AgentProcess;
 use crate::cli::{ClientToolPolicy, ReplayTurns};
 use crate::extension::{MuxExtension, NoopExtension};
+use crate::journal::Journal;
 use crate::jsonrpc::{Id, Incoming, JsonRpcError, ParseError};
 use crate::mask::MaskList;
 use crate::mux::actor::{
@@ -215,6 +216,7 @@ impl MuxRegistry {
         subscriber: Subscriber,
         agent_cwd: String,
         mask: Arc<MaskList>,
+        journal: Option<Journal>,
     ) -> Result<MuxHandle, RegistryError> {
         let Some(mux_id) = self.launcher_mux.clone() else {
             return Err(RegistryError::UnknownMux);
@@ -228,6 +230,7 @@ impl MuxRegistry {
             agent,
             mux_id.clone(),
             MuxOptions {
+                journal,
                 mask,
                 replay_policy: self.replay_policy,
                 mux_ttl: self.mux_ttl,
@@ -312,6 +315,7 @@ impl MuxRegistry {
             agent,
             mux_id.to_string(),
             MuxOptions {
+                journal: None,
                 mask: Arc::clone(&self.mask),
                 replay_policy: self.replay_policy,
                 mux_ttl: self.mux_ttl,

@@ -22,6 +22,7 @@ use tokio::time::{Instant, timeout};
 
 use crate::agent::process::AgentProcess;
 use crate::config::LauncherConfig;
+use crate::journal::{By, Journal, kind as jkind};
 use crate::mask::MaskList;
 use crate::mux::{MuxHandle, MuxMsg, MuxRegistry};
 use crate::subscriber::{OutMsg, Subscriber};
@@ -36,6 +37,9 @@ pub struct Launcher {
     config: Arc<LauncherConfig>,
     registry: Arc<MuxRegistry>,
     state: Mutex<LaunchState>,
+    /// The session's journal ([SPT-6](../../../tickets/SPT-6.md)): the launch and the keeper's
+    /// reports are recorded here, as claims (SPEC R-SPT-5).
+    journal: Journal,
 }
 
 #[derive(Default)]
@@ -61,12 +65,29 @@ struct Pending {
 }
 
 impl Launcher {
-    pub fn new(config: Arc<LauncherConfig>, registry: Arc<MuxRegistry>) -> Arc<Self> {
+    pub fn new(
+        config: Arc<LauncherConfig>,
+        registry: Arc<MuxRegistry>,
+        journal: Journal,
+    ) -> Arc<Self> {
         Arc::new(Self {
             config,
             registry,
             state: Mutex::new(LaunchState::default()),
+            journal,
         })
+    }
+
+    fn record(&self, kind: &str, pid: Option<i32>, m: Value) {
+        let by = By {
+            class: "local",
+            sub: "launch".to_string(),
+            conn: "launch".to_string(),
+            pid,
+        };
+        if let Err(err) = self.journal.record(kind, None, Some(&by), m, false) {
+            tracing::error!(error = %err, "journal write failed");
+        }
     }
 
     /// Bind both sockets and serve them until the process ends.
@@ -262,10 +283,15 @@ impl Launcher {
         )
         .await?;
         tracing::info!(pid, argv = ?parsed.argv, "launch accepted; waiting for its streams");
+        self.record(
+            jkind::LAUNCH,
+            Some(pid),
+            json!({"argv": parsed.argv, "cwd": parsed.cwd_for_record, "claimed": true}),
+        );
 
         // The control connection: the server's lines out; the keeper's reports in.
         tokio::spawn(write_control(write, control_rx));
-        tokio::spawn(read_control(read));
+        tokio::spawn(read_control(read, self.journal.clone(), pid));
 
         // A launch that does not bind both streams in time is void.
         let me = Arc::clone(&self);
@@ -279,6 +305,11 @@ impl Launcher {
                     json!({"reason": "the agent streams were not bound within 5 seconds"}),
                 ));
                 tracing::warn!("launch void: its streams were not bound in time");
+                me.record(
+                    jkind::NOTE,
+                    Some(pending.pid),
+                    json!({"note": "launch void: its streams were not bound in time"}),
+                );
             }
         });
         Ok(())
@@ -336,13 +367,13 @@ impl Launcher {
     /// Both streams are bound: install the session and run the server's launch client in it.
     async fn start_session(self: Arc<Self>, pending: Pending) -> Result<()> {
         let control = pending.control.clone();
-        let stop_control = pending.control.clone();
         let agent = AgentProcess::launched(
             pending.stdio.expect("bound"),
             pending.stderr.expect("bound"),
-            Box::new(move || {
-                let _ = stop_control.send(wire::notification(wire::STOP, json!({})));
-            }),
+            // The keeper is told to stop by the launch client, when its ordered channel reports
+            // the session closed, so a settled prompt always reaches the launcher before the stop
+            // does. Asking from here, the actor's shutdown, could overtake the settlement.
+            Box::new(|| {}),
         );
         let (out_tx, out_rx) = mpsc::unbounded_channel();
         let subscriber = Subscriber::new(
@@ -367,9 +398,16 @@ impl Launcher {
             &literals,
             &self.config.masking.bearer_prefixes,
         ));
+        self.journal.set_mask(Arc::clone(&mask));
         let handle = match self
             .registry
-            .install_launched(agent, subscriber, pending.cwd.clone(), mask)
+            .install_launched(
+                agent,
+                subscriber,
+                pending.cwd.clone(),
+                mask,
+                Some(self.journal.clone()),
+            )
             .await
         {
             Ok(h) => h,
@@ -395,6 +433,7 @@ impl Launcher {
 struct ParsedLaunch {
     argv: Vec<String>,
     cwd: String,
+    cwd_for_record: String,
     prompt: Option<Vec<Value>>,
     secrets: Vec<String>,
 }
@@ -437,6 +476,7 @@ fn parse_launch(params: &Value) -> Result<ParsedLaunch, String> {
     };
     Ok(ParsedLaunch {
         argv,
+        cwd_for_record: cwd.clone(),
         cwd,
         prompt,
         secrets,
@@ -453,9 +493,12 @@ async fn run_launch_client(
     cwd: String,
     prompt: Option<Vec<Value>>,
 ) {
+    // A launch that cannot open its session ends it: the launcher hears why, then its keeper is
+    // told to stop the agent.
     let fail = |reason: String| {
         tracing::warn!(%reason, "launch client failed");
         let _ = control.send(wire::notification(wire::FAILED, json!({"reason": reason})));
+        let _ = control.send(wire::notification(wire::STOP, json!({})));
     };
     let send = |line: String| {
         let handle = handle.clone();
@@ -540,7 +583,14 @@ async fn run_launch_client(
     }
     // The launch client stays attached for the session's life, so the session has no idle
     // timeout (SPEC R-SPT-24); what it receives from here on is not its to act on.
-    while out_rx.recv().await.is_some() {}
+    // The session ends with a close (or the channel's end); everything before it has been passed
+    // on, so the keeper is told to stop only now (SPEC R-SPT-4).
+    while let Some(msg) = out_rx.recv().await {
+        if matches!(msg, OutMsg::Close { .. }) {
+            break;
+        }
+    }
+    let _ = control.send(wire::notification(wire::STOP, json!({})));
 }
 
 /// Wait for the response to request `id`, streaming agent message text to `output` meanwhile.
@@ -584,9 +634,14 @@ async fn write_control(mut write: OwnedWriteHalf, mut rx: mpsc::UnboundedReceive
     }
 }
 
-/// The keeper's reports: claims, recorded as such (SPEC R-SPT-5). The journal records them from
-/// SPT-6; until then they are logged.
-async fn read_control(read: tokio::net::unix::OwnedReadHalf) {
+/// The keeper's reports: claims, recorded as such (SPEC R-SPT-5).
+async fn read_control(read: tokio::net::unix::OwnedReadHalf, journal: Journal, pid: i32) {
+    let by = By {
+        class: "local",
+        sub: "keeper".to_string(),
+        conn: "launch".to_string(),
+        pid: Some(pid),
+    };
     let mut reader = BufReader::new(read);
     loop {
         match read_line(&mut reader, None).await {
@@ -594,14 +649,24 @@ async fn read_control(read: tokio::net::unix::OwnedReadHalf) {
                 let Ok(msg) = serde_json::from_slice::<Value>(&line) else {
                     continue;
                 };
-                match msg.get("method").and_then(Value::as_str) {
+                let (kind, what) = match msg.get("method").and_then(Value::as_str) {
                     Some(wire::PID) => {
-                        tracing::info!(params = %msg["params"], "keeper reports the agent's pid (claimed)")
+                        (jkind::NOTE, "the keeper reports the agent's pid (claimed)")
                     }
-                    Some(wire::EXIT) => {
-                        tracing::info!(params = %msg["params"], "keeper reports the agent's exit (claimed)")
+                    Some(wire::EXIT) => (
+                        jkind::AGENT_EXIT,
+                        "the keeper reports the agent's exit (claimed)",
+                    ),
+                    _ => {
+                        tracing::debug!("unexpected line on the control connection");
+                        continue;
                     }
-                    _ => tracing::debug!("unexpected line on the control connection"),
+                };
+                tracing::info!(params = %msg["params"], "{what}");
+                let mut m = msg["params"].clone();
+                m["claimed"] = json!(true);
+                if let Err(err) = journal.record(kind, None, Some(&by), m, false) {
+                    tracing::debug!(error = %err, "keeper report not journalled");
                 }
             }
             _ => return,
