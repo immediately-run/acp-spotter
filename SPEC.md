@@ -247,7 +247,9 @@ to run; it makes a session safe to share, as far as §12 says.
     chunk of the same kind, before the next message of that session that is not a chunk of that
     stream, before any response (which names no session and may settle a prompt, whose text
     must leave first), or after 250 ms; so order is never changed. A chunk that carries anything
-    but its text (annotations, `_meta`) is masked whole, not as part of a stream. Launch values
+    but its text and its message's `messageId` (annotations, `_meta`) is masked whole, not as part
+    of a stream. A chunk of another `messageId` than the held text's releases that text first,
+    under its own message's id (SPT-19: opencode names the message on every chunk). Launch values
     over 64 KiB are skipped, not refused: only the configuration can be refused.
   - **Every match writes a `note`** naming the list entry's index, never its value, so masking can
     never hide something silently.

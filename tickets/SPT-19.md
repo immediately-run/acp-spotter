@@ -1,9 +1,10 @@
 ---
 id: SPT-19
 title: "SPT-19 — Verified against opencode acp: an end-to-end test with a pinned opencode and a local model stub, and its differences written down"
-status: available
+status: done
 depends_on: []
 description: "Fieldhouse moves opencode legs to Spotter first (the owner, 2026-12-01): test opencode acp through launch, masking, permissions, cancel and the journal against a pinned opencode and a local OpenAI-compatible stub, and write down where its ACP meets a Spotter rule."
+updated: 2026-12-01
 ---
 
 **Brief:** the owner, 2026-12-01 (in a Claude Code session), on which harness moves to Spotter first in Fieldhouse: "OpenCode first".
@@ -37,10 +38,12 @@ The test of step 3; `cargo test --workspace` still passes without `OPENCODE_BIN`
 
 ### Exit criteria
 
-- [ ] The test passes against the pinned opencode, its output quoted in the PR.
-- [ ] `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` pass.
-- [ ] `docs/agents/opencode.md` lists every difference found.
+- [x] The test passes against the pinned opencode, its output quoted in the PR.
+- [x] `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` pass.
+- [x] `docs/agents/opencode.md` lists every difference found.
 
 ## Status
 
 _filed 2026-12-01._
+
+_2026-12-01: done._
