@@ -285,6 +285,11 @@ impl Journal {
         self.inner.lock().expect("journal").failed.clone()
     }
 
+    /// Whether `spotter.end` has been written.
+    pub fn ended(&self) -> bool {
+        self.inner.lock().expect("journal").ended
+    }
+
     pub fn seq(&self) -> u64 {
         self.inner.lock().expect("journal").seq
     }

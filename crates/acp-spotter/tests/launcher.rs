@@ -721,3 +721,128 @@ fn the_journal_records_the_session_and_a_follower_reads_it_live() {
         .unwrap();
     assert!(!wrong.status.success(), "another run's h_0 must not verify");
 }
+
+/// Every record of the server's journal, in order.
+fn journal_records(server: &Server) -> Vec<Value> {
+    let mut segments: Vec<PathBuf> = std::fs::read_dir(server.dir.join("journal"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
+        .collect();
+    segments.sort();
+    segments
+        .iter()
+        .flat_map(|p| {
+            std::fs::read_to_string(p)
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect::<Vec<Value>>()
+        })
+        .collect()
+}
+
+fn wait_for_exit(child: &mut Child, within: Duration, what: &str) -> std::process::ExitStatus {
+    let deadline = Instant::now() + within;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        assert!(Instant::now() < deadline, "{what} did not exit");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// SPEC R-SPT-23: a drain with a prompt in flight, a permission request pending and an agent
+/// that never answers still ends the journal within its bound, and the server exits.
+#[test]
+fn a_drain_ends_a_stuck_session_within_its_bound() {
+    let mut server = Server::start("drain");
+    server.open_launch_window();
+    let mut launch = server
+        .launch(
+            Some("hold on"),
+            &[
+                ("MOCK_ACP_EMIT_PERMISSION", "1"),
+                ("MOCK_ACP_PROMPT_DELAY_MS", "60000"),
+            ],
+        )
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    // Wait until the agent has asked for permission: the prompt is in flight.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !journal_records(&server)
+        .iter()
+        .any(|r| r["k"] == "acp.out" && r["m"]["method"] == "session/request_permission")
+    {
+        assert!(Instant::now() < deadline, "the agent never asked");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let started = Instant::now();
+    let drained = Command::new(spotter())
+        .args(["drain", "--within", "2", "--socket"])
+        .arg(server.operator())
+        .output()
+        .unwrap();
+    assert!(
+        drained.status.success(),
+        "{}",
+        String::from_utf8_lossy(&drained.stderr)
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "the drain took {:?}",
+        started.elapsed()
+    );
+    wait_for_exit(&mut server.child, Duration::from_secs(5), "the server");
+    wait_for_exit(&mut launch, Duration::from_secs(5), "the launch");
+
+    let records = journal_records(&server);
+    let last = records.last().unwrap();
+    assert_eq!(last["k"], "spotter.end");
+    assert_eq!(last["m"]["reason"], "drained");
+    let said = String::from_utf8_lossy(&drained.stdout).to_string();
+    assert!(said.contains(&last["seq"].to_string()), "{said}");
+    assert!(
+        records
+            .iter()
+            .any(|r| r["k"] == "perm.resolved" && r["m"]["drain"] == true),
+        "the pending permission request is answered cancelled"
+    );
+    let cancel = records
+        .iter()
+        .find(|r| r["k"] == "acp.in" && r["m"]["method"] == "session/cancel")
+        .expect("the prompt in flight is cancelled");
+    assert_eq!(cancel["from"]["source"], "spotter");
+    let verified = Command::new(spotter())
+        .args(["journal-verify", "--dir"])
+        .arg(server.dir.join("journal"))
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&verified.stdout).contains("chain intact, ended"));
+}
+
+/// A drain before any launch ends the journal and the server; nothing launches after it.
+#[test]
+fn a_drain_before_a_launch_ends_the_server() {
+    let mut server = Server::start("drain-early");
+    let answer = line_exchange(
+        &server.operator(),
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "_spotter/drain", "params": {"within": 1}}),
+    );
+    assert!(answer["result"]["seq"].as_u64().is_some(), "{answer}");
+    wait_for_exit(&mut server.child, Duration::from_secs(5), "the server");
+    let records = journal_records(&server);
+    let kinds: Vec<&str> = records.iter().map(|r| r["k"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["spotter.start", "spotter.end"]);
+    // A bound out of range is refused, not taken.
+    let server = Server::start("drain-bad");
+    let answer = line_exchange(
+        &server.operator(),
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "_spotter/drain", "params": {"within": 600}}),
+    );
+    assert_eq!(answer["error"]["code"], -32602);
+}

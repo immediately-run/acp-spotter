@@ -32,6 +32,9 @@ use crate::wire;
 pub const HELLO_WINDOW: Duration = Duration::from_secs(5);
 /// The server's own client of the mux: the launch, attributed `local` (SPEC R-SPT-4).
 pub const LAUNCH_PEER_ID: &str = "spotter:launch";
+/// `drain`'s bound when the operator names none, and the most it may name (SPEC R-SPT-23).
+pub const DRAIN_DEFAULT: Duration = Duration::from_secs(5);
+pub const DRAIN_MAX: Duration = Duration::from_secs(60);
 
 pub struct Launcher {
     config: Arc<LauncherConfig>,
@@ -40,6 +43,8 @@ pub struct Launcher {
     /// The session's journal ([SPT-6](../../../tickets/SPT-6.md)): the launch and the keeper's
     /// reports are recorded here, as claims (SPEC R-SPT-5).
     journal: Journal,
+    /// Told once a drain has ended the journal: the server then exits (SPEC R-SPT-23).
+    shutdown: tokio::sync::Notify,
 }
 
 #[derive(Default)]
@@ -49,6 +54,10 @@ struct LaunchState {
     /// A launch has bound its streams and holds the session (SPEC R-SPT-31).
     session_started: bool,
     pending: Option<Pending>,
+    /// The installed session, and its launch's control connection, for `drain`.
+    session: Option<(MuxHandle, mpsc::UnboundedSender<String>)>,
+    /// A drain has begun: no launch is accepted any more.
+    drained: bool,
 }
 
 struct Pending {
@@ -75,6 +84,7 @@ impl Launcher {
             registry,
             state: Mutex::new(LaunchState::default()),
             journal,
+            shutdown: tokio::sync::Notify::new(),
         })
     }
 
@@ -96,8 +106,15 @@ impl Launcher {
         );
         let op = Arc::clone(&self);
         let operator_task = tokio::spawn(async move { op.accept_operator(operator).await });
-        let local_task = tokio::spawn(async move { self.accept_local(local).await });
+        let me = Arc::clone(&self);
+        let local_task = tokio::spawn(async move { me.accept_local(local).await });
         tokio::select! {
+            _ = self.shutdown.notified() => {
+                // Let the keeper's stop leave on its control connection before the process ends.
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                tracing::info!("drained; exiting");
+                Ok(())
+            }
             r = operator_task => r.context("operator socket task")?,
             r = local_task => r.context("local socket task")?,
         }
@@ -126,8 +143,7 @@ impl Launcher {
         }
     }
 
-    /// The operator's requests (SPEC R-SPT-27). `_spotter/drain` and `_spotter/stop` come with
-    /// SPT-9.
+    /// The operator's requests (SPEC R-SPT-27).
     async fn serve_operator(&self, stream: UnixStream) -> Result<()> {
         let (read, mut write) = stream.into_split();
         let mut reader = BufReader::new(read);
@@ -142,9 +158,33 @@ impl Launcher {
             let id = msg.get("id").cloned().unwrap_or(Value::Null);
             let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
             let reply = match method {
+                wire::DRAIN => {
+                    let within = match msg.get("params").and_then(|p| p.get("within")) {
+                        None | Some(Value::Null) => Some(DRAIN_DEFAULT),
+                        Some(v) => v
+                            .as_f64()
+                            .filter(|s| *s > 0.0 && *s <= DRAIN_MAX.as_secs_f64())
+                            .map(Duration::from_secs_f64),
+                    };
+                    let Some(within) = within else {
+                        let reply = wire::error(
+                            &id,
+                            wire::ERR_INVALID_PARAMS,
+                            "within must be seconds, more than 0 and at most 60",
+                        );
+                        write_line(&mut write, &reply).await?;
+                        continue;
+                    };
+                    let seq = self.drain(within).await;
+                    write_line(&mut write, &wire::result(&id, json!({"seq": seq}))).await?;
+                    self.shutdown.notify_one();
+                    return Ok(());
+                }
                 wire::EXPECT_LAUNCH => {
                     let mut state = self.state.lock().await;
-                    if state.session_started {
+                    if state.drained {
+                        wire::error(&id, wire::ERR_NOT_PERMITTED, "the server is draining")
+                    } else if state.session_started {
                         wire::error(
                             &id,
                             wire::ERR_NOT_PERMITTED,
@@ -164,6 +204,47 @@ impl Launcher {
             };
             write_line(&mut write, &reply).await?;
         }
+    }
+
+    /// Drain the session within `within` (SPEC R-SPT-23): the mux refuses new input, answers
+    /// pending permission requests `cancelled` and cancels the prompt in flight, then ends the
+    /// journal; the keeper is asked to stop the agent. Returns the journal's last sequence number,
+    /// once `spotter.end` is written.
+    async fn drain(&self, within: Duration) -> u64 {
+        let started = Instant::now();
+        let session = {
+            let mut state = self.state.lock().await;
+            state.drained = true;
+            state.window_open = false;
+            state.session.clone()
+        };
+        tracing::info!(?within, "drain requested");
+        if let Some((mux, control)) = session {
+            // The mux ends the session a little before the bound, so the reply makes it.
+            let margin = (within / 4).min(Duration::from_millis(500));
+            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+            let msg = MuxMsg::Drain {
+                deadline: started + within - margin,
+                ack: ack_tx,
+            };
+            let left = within.saturating_sub(started.elapsed());
+            if let Ok(Ok(())) = timeout(left, mux.tx.send(msg)).await {
+                let left = within.saturating_sub(started.elapsed());
+                if timeout(left, ack_rx).await.is_err() {
+                    tracing::warn!("the session did not drain in time; ending the journal here");
+                }
+            }
+            let _ = control.send(wire::notification(wire::STOP, json!({})));
+        }
+        // Whatever happened above, the journal ends here at the latest.
+        if !self.journal.ended()
+            && let Err(err) =
+                self.journal
+                    .record(jkind::END, None, None, json!({"reason": "drained"}), true)
+        {
+            tracing::error!(error = %err, "could not end the journal");
+        }
+        self.journal.seq()
     }
 
     async fn accept_local(self: Arc<Self>, listener: UnixListener) -> Result<()> {
@@ -415,6 +496,7 @@ impl Launcher {
                 bail!("could not install the session: {err}");
             }
         };
+        self.state.lock().await.session = Some((handle.clone(), control.clone()));
         tokio::spawn(run_launch_client(
             handle,
             out_rx,

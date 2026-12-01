@@ -52,6 +52,16 @@ fn main() -> Result<()> {
                 }
             }
         }
+        Some(Command::Drain { socket, within }) => match launch::drain(&socket, within) {
+            Ok(seq) => {
+                println!("drained; the journal ends at {seq}");
+                Ok(())
+            }
+            Err(err) => {
+                eprintln!("acp-spotter drain: {err:#}");
+                std::process::exit(1);
+            }
+        },
         Some(Command::Follow { dir, from, expect }) => {
             let expect = parse_hash(expect.as_deref())?;
             let stdout = std::io::stdout();

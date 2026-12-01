@@ -16,6 +16,7 @@ pub const PID: &str = "_spotter/pid";
 pub const EXIT: &str = "_spotter/exit";
 pub const EXPECT_LAUNCH: &str = "_spotter/expect_launch";
 pub const CLOSE_LAUNCH: &str = "_spotter/close_launch";
+pub const DRAIN: &str = "_spotter/drain";
 
 /// The two agent streams a launch binds (SPEC R-SPT-4).
 pub const STREAM_STDIO: &str = "stdio";
@@ -26,6 +27,7 @@ pub const ERR_NOT_PERMITTED: i64 = -33001;
 pub const ERR_BUSY: i64 = -33002;
 pub const ERR_INVALID_LAUNCH: i64 = -33003;
 pub const ERR_METHOD_NOT_FOUND: i64 = -32601;
+pub const ERR_INVALID_PARAMS: i64 = -32602;
 
 /// The most a first line (a launch, a hello, an operator request) may be.
 pub const FIRST_LINE_MAX: usize = 64 * 1024;

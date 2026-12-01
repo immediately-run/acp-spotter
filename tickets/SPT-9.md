@@ -1,9 +1,10 @@
 ---
 id: SPT-9
 title: "SPT-9 — Lifecycle: `drain` on the operator socket, and no idle timeout in the launcher mode"
-status: available
+status: done
 depends_on: [SPT-3, SPT-4, SPT-6]
 description: drain refuses new input, cancels prompts, closes agents' stdin, asks keepers to stop their agents and writes spotter.end within a bound; in the launcher mode no client leaving ever ends the session.
+updated: 2026-12-01
 ---
 
 **Brief:** the owner, 2026-12-01 (in a Claude Code session): "I'd fork acp-mux as spotter ( with proper attribution, of course), add what we need, and release it. Under the same MIT license." and "Public is fine. acp-spotter Is a good name for disambiguating".
@@ -35,8 +36,10 @@ A drain with a prompt in flight and a stuck agent; the journal's last record; a 
 
 ### Exit criteria
 
-- [ ] The tests pass; clippy and fmt clean; R-SPT-23 and 24 marked built.
+- [x] The tests pass; clippy and fmt clean; R-SPT-23 and 24 marked built.
 
 ## Status
 
 _filed 2026-12-01._
+
+_2026-12-01: done._

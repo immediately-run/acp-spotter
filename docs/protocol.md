@@ -18,9 +18,18 @@ Requests, each answered on the same connection; a connection may send several.
 |---|---|---|
 | `_spotter/expect_launch` | none | `{}`; error `-33001` once a launch holds the session |
 | `_spotter/close_launch` | none | `{}` |
+| `_spotter/drain` | `{"within": seconds}`, optional, more than 0 and at most 60 (default 5) | `{"seq": n}`, the journal's last record, once `spotter.end` is written; `-32602` for a bound out of range |
 
 `expect_launch` opens the launch window for one launch: the next accepted launch closes it
-(SPEC R-SPT-4). `_spotter/drain` and `_spotter/stop` come with SPT-9.
+(SPEC R-SPT-4).
+
+`drain` (SPEC R-SPT-23, [SPT-9](../tickets/SPT-9.md)) refuses every client's input from then on
+(`-33001` for a request), answers each pending `session/request_permission` with
+`{"outcome": {"outcome": "cancelled"}}`, sends `session/cancel` for a prompt in flight, and ends the
+session when the prompt settles or a little before the bound, whichever is first: `spotter.end`
+with the reason `drained`, every client closed (WebSocket close 1001), and `_spotter/stop` to the
+keeper. The server then exits, releasing the journal's lock. `acp-spotter drain --socket
+<runtime_dir>/operator.sock [--within <s>]` sends it and prints the journal's last sequence number.
 
 ## Local socket
 

@@ -206,6 +206,17 @@ pub enum Command {
         #[arg(last = true, required = true, value_name = "AGENT")]
         argv: Vec<String>,
     },
+    /// Drain the session: refuse new input, cancel what is pending, end the journal with
+    /// `spotter.end`, have the keeper stop the agent, and let the server exit (SPEC R-SPT-23).
+    /// Prints the journal's last sequence number.
+    Drain {
+        /// The server's operator socket (`<runtime_dir>/operator.sock`).
+        #[arg(long, value_name = "PATH", env = "ACP_SPOTTER_OPERATOR_SOCKET")]
+        socket: PathBuf,
+        /// The bound, in seconds (at most 60).
+        #[arg(long, value_name = "SECONDS", default_value_t = 5.0)]
+        within: f64,
+    },
     /// Stream the journal's records from `--from` on to stdout, verifying every one, until
     /// `spotter.end` (SPEC R-SPT-20). Exits non-zero, writing nothing more, on a record that does
     /// not chain, or when the server is gone without `spotter.end`.
