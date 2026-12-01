@@ -1,11 +1,16 @@
-//! Subprocess driver for an ACP agent over NDJSON stdin/stdout.
+//! The agent connection: an ACP agent over NDJSON, either a subprocess the mux spawned (acp-mux's
+//! spawn mode, for local use) or an agent a launcher started, whose stdio arrives as two Unix
+//! sockets ([SPT-3](../../../../tickets/SPT-3.md); SPEC R-SPT-1, R-SPT-4). The mux actor sees
+//! one interface either way.
 
 use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
+use tokio::io::AsyncWrite;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, Command};
+use tokio::net::UnixStream;
+use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
@@ -21,9 +26,26 @@ const STDOUT_CAPACITY: usize = 1024;
 /// protocol traffic must stay on stdout.
 const STDERR_CAPACITY: usize = 1024;
 
+/// What the agent's stdin is written through.
+type AgentStdin = Box<dyn AsyncWrite + Send + Unpin>;
+
+/// How a launched agent is stopped: the server cannot signal it (SPEC R-SPT-1), so it asks the
+/// agent's keeper over the launch's control connection.
+pub type StopKeeper = Box<dyn FnOnce() + Send>;
+
+enum Owner {
+    /// A subprocess the mux spawned and may kill.
+    Spawned(Child),
+    /// An agent a launcher started: the server holds its stdio sockets, never the process.
+    Launched {
+        stdout_closed: Option<tokio::sync::oneshot::Receiver<()>>,
+        stop_keeper: Option<StopKeeper>,
+    },
+}
+
 pub struct AgentProcess {
-    child: Child,
-    stdin: Option<ChildStdin>,
+    owner: Owner,
+    stdin: Option<AgentStdin>,
     stdout_rx: Option<mpsc::Receiver<Vec<u8>>>,
     stdout_pump: Option<JoinHandle<()>>,
     stderr_rx: Option<mpsc::Receiver<Vec<u8>>>,
@@ -58,13 +80,38 @@ impl AgentProcess {
         let stderr_pump = tokio::spawn(pump_lines(stderr, stderr_tx, "stderr", PumpMode::Lossy));
 
         Ok(AgentProcess {
-            child,
-            stdin: Some(stdin),
+            owner: Owner::Spawned(child),
+            stdin: Some(Box::new(stdin)),
             stdout_rx: Some(stdout_rx),
             stdout_pump: Some(stdout_pump),
             stderr_rx: Some(stderr_rx),
             stderr_pump: Some(stderr_pump),
         })
+    }
+
+    /// An agent a launcher started: `stdio` is its stdin and stdout, `stderr` its stderr, both
+    /// already bound to the launch (SPEC R-SPT-4). `stop_keeper` asks its keeper to stop it.
+    pub fn launched(stdio: UnixStream, stderr: UnixStream, stop_keeper: StopKeeper) -> Self {
+        let (stdout, stdin) = stdio.into_split();
+        let (stdout_tx, stdout_rx) = mpsc::channel(STDOUT_CAPACITY);
+        let (stderr_tx, stderr_rx) = mpsc::channel(STDERR_CAPACITY);
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+        let stdout_pump = tokio::spawn(async move {
+            pump_lines(stdout, stdout_tx, "stdout", PumpMode::Blocking).await;
+            let _ = closed_tx.send(());
+        });
+        let stderr_pump = tokio::spawn(pump_lines(stderr, stderr_tx, "stderr", PumpMode::Lossy));
+        AgentProcess {
+            owner: Owner::Launched {
+                stdout_closed: Some(closed_rx),
+                stop_keeper: Some(stop_keeper),
+            },
+            stdin: Some(Box::new(stdin)),
+            stdout_rx: Some(stdout_rx),
+            stdout_pump: Some(stdout_pump),
+            stderr_rx: Some(stderr_rx),
+            stderr_pump: Some(stderr_pump),
+        }
     }
 
     /// Take ownership of the stdout NDJSON channel. After this returns,
@@ -101,17 +148,38 @@ impl AgentProcess {
         self.stdout_rx.as_mut()?.recv().await
     }
 
-    /// Graceful stop: close stdin, wait up to `wait` for the child to exit,
-    /// kill on overrun.
+    /// Graceful stop: close stdin, wait up to `wait` for the agent to end, then kill a spawned
+    /// child, or ask a launched agent's keeper to stop it.
     pub async fn shutdown(mut self, wait: Duration) -> Result<()> {
-        drop(self.stdin.take());
-        match timeout(wait, self.child.wait()).await {
-            Ok(Ok(_status)) => {}
-            Ok(Err(err)) => return Err(err.into()),
-            Err(_) => {
-                tracing::warn!("agent did not exit within {:?}; sending kill", wait);
-                let _ = self.child.start_kill();
-                let _ = self.child.wait().await;
+        if let Some(mut stdin) = self.stdin.take() {
+            let _ = stdin.shutdown().await;
+        }
+        match &mut self.owner {
+            Owner::Spawned(child) => match timeout(wait, child.wait()).await {
+                Ok(Ok(_status)) => {}
+                Ok(Err(err)) => return Err(err.into()),
+                Err(_) => {
+                    tracing::warn!("agent did not exit within {:?}; sending kill", wait);
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                }
+            },
+            Owner::Launched {
+                stdout_closed,
+                stop_keeper,
+            } => {
+                let closed = match stdout_closed.take() {
+                    Some(rx) => timeout(wait, rx).await.is_ok(),
+                    None => true,
+                };
+                if !closed {
+                    tracing::warn!("launched agent did not close its stdout within {:?}", wait);
+                }
+                // Whether or not it closed, the keeper is told to stop it: the server never
+                // signals the agent itself.
+                if let Some(stop) = stop_keeper.take() {
+                    stop();
+                }
             }
         }
         if let Some(handle) = self.stdout_pump.take() {

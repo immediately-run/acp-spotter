@@ -1,7 +1,7 @@
 use std::net::IpAddr;
 use std::path::PathBuf;
 
-use clap::{Parser, ValueEnum};
+use clap::{Parser, Subcommand, ValueEnum};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -9,7 +9,13 @@ use clap::{Parser, ValueEnum};
     version,
     about = "Standards-oriented ACP session multiplexer"
 )]
+#[command(args_conflicts_with_subcommands = true)]
 pub struct Cli {
+    /// Launcher mode's commands ([SPT-3](../../../tickets/SPT-3.md)). Without one, acp-spotter
+    /// runs acp-mux's spawn mode, for local use, with the flags below.
+    #[command(subcommand)]
+    pub command: Option<Command>,
+
     /// Bind address for the HTTP/WS listener.
     #[arg(long, default_value = "127.0.0.1")]
     pub host: IpAddr,
@@ -166,4 +172,38 @@ pub fn split_agent_cmd(raw: &str) -> Option<(String, Vec<String>)> {
     let mut it = raw.split_whitespace().map(str::to_string);
     let prog = it.next()?;
     Ok::<_, ()>((prog, it.collect())).ok()
+}
+
+/// Launcher mode (SPEC R-SPT-1, R-SPT-4, R-SPT-26).
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Serve one session in launcher mode, configured by a TOML file. The server starts no
+    /// process; an agent joins through `acp-spotter launch`.
+    Serve {
+        /// The configuration file (SPEC R-SPT-26).
+        #[arg(long, value_name = "PATH")]
+        config: PathBuf,
+        /// Logging verbosity. Overridden by RUST_LOG when that variable is set.
+        #[arg(long, value_enum, default_value_t = LogLevel::Info)]
+        log_level: LogLevel,
+    },
+    /// Start an agent with the server holding its stdio. Run as the agent's user, in place of
+    /// the agent command; prints the first prompt's message text and exits with its status.
+    Launch {
+        /// The server's local socket (`<runtime_dir>/local.sock`).
+        #[arg(long, value_name = "PATH", env = "ACP_SPOTTER_LOCAL_SOCKET")]
+        socket: PathBuf,
+        /// A file holding the first prompt's text.
+        #[arg(long, value_name = "PATH", conflicts_with = "prompt_stdin")]
+        prompt_file: Option<PathBuf>,
+        /// Read the first prompt's text from stdin.
+        #[arg(long)]
+        prompt_stdin: bool,
+        /// More environment variable names whose values are secret, for the masking list.
+        #[arg(long, value_name = "NAME", value_delimiter = ',')]
+        mask_env: Vec<String>,
+        /// The agent's command and arguments: an ACP agent speaking on stdio.
+        #[arg(last = true, required = true, value_name = "AGENT")]
+        argv: Vec<String>,
+    },
 }

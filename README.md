@@ -38,7 +38,9 @@ See [SPEC.md](SPEC.md) for the rules and their status. In short:
 - **The journal.** An ordered, hash-chained record of every message in and out,
   in create-only segments, that a host follows with `acp-spotter follow` and resumes
   from any sequence number.
-- **Attaching to an agent it did not start.** A launcher starts the agent with a
+- **Attaching to an agent it did not start** (built, SPT-3: `acp-spotter serve
+  --config` and `acp-spotter launch`; see the [crate README](crates/acp-spotter/README.md#launcher-mode-spotter-spt-3)
+  and [docs/protocol.md](docs/protocol.md)). A launcher starts the agent with a
   connected socket as its stdio, so the agent stays in its caller's process tree
   and environment, and Spotter runs as an unprivileged user of its own.
 - **Plain command-line tools** wrapped as ACP agents.

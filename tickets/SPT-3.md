@@ -1,9 +1,11 @@
 ---
 id: SPT-3
 title: "SPT-3 — Attach to an agent a launcher started: the configuration, the agent transport, the local socket and `launch`"
-status: available
+status: done
 depends_on: [SPT-2]
 description: "Spotter attaches to an agent a launcher started rather than spawning it: an agent-transport seam in place of acp-mux's spawned process, the local socket with peer-uid checks, `acp-spotter launch` (the keeper) and `acp-spotter prompt`, with observed and claimed facts kept apart."
+assignee: Claude
+updated: 2026-12-01
 ---
 
 **Brief:** the owner, 2026-12-01 (in a Claude Code session): "I'd fork acp-mux as spotter ( with proper attribution, of course), add what we need, and release it. Under the same MIT license." and "Public is fine. acp-spotter Is a good name for disambiguating".
@@ -40,9 +42,13 @@ A fake ACP agent launched through a real keeper: the session works end to end; t
 
 ### Exit criteria
 
-- [ ] The tests pass; `cargo clippy -- -D warnings` and `cargo fmt --check` clean.
-- [ ] The crate README describes the launcher mode; R-SPT-1, 4, 5 and 6 marked built in SPEC.md.
+- [x] The tests pass; `cargo clippy -- -D warnings` and `cargo fmt --check` clean.
+- [x] The crate README describes the launcher mode; R-SPT-1, 4, 5 and 6 marked built in SPEC.md (R-SPT-4 except `--plain`/`--pty`, SPT-8; R-SPT-5 partly, its journal kinds SPT-6).
 
 ## Status
 
 _filed 2026-12-01._
+
+_2026-12-01: claimed by Claude._
+
+_2026-12-01: built: the configuration and its refusals (src/config.rs); the agent connection, spawned or launched (src/agent/process.rs); launcher mode's server, sockets, launch window, hellos bound by pid within 5 s, the server's own initialize, session/new and first prompt, one mux id, HTTP surface /acp and /healthz (src/launcher.rs, src/mux/registry.rs, src/server.rs); acp-spotter launch, foreground and keeper (src/launch.rs); _spotter/* messages (src/wire.rs, docs/protocol.md). 9 end-to-end tests (tests/launcher.rs). Found and fixed on the way: the keeper held the caller's stdout open, so $(acp-spotter launch …) waited for the agent's whole life; the mock agent used a pre-ACP update field. Spec amended: R-SPT-26's uid refusals apply under the boundary only._

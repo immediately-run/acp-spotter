@@ -20,6 +20,10 @@
 //!   "cancelled"}`. The mock does NOT block on the response; it carries
 //!   on so subscriber-side response handling can be tested independently
 //!   of agent turn timing.
+//! - `MOCK_ACP_ECHO_ENV=NAME` — on `session/prompt`, stream the value of the
+//!   variable NAME as the one message chunk, so a test sees the agent's
+//!   environment.
+//! - `MOCK_ACP_EXIT_AFTER_PROMPT=1` — exit after answering the first prompt.
 //! - `MOCK_ACP_PROMPT_DELAY_MS=N` — sleep N ms before responding to
 //!   `session/prompt`. Lets a test keep a permission request open while a
 //!   second client attaches.
@@ -165,15 +169,23 @@ fn main() {
                     stdout.flush().ok();
                 }
 
-                // Stream two update notifications.
-                for chunk in ["hello ", "world"] {
+                // Stream two update notifications; with MOCK_ACP_ECHO_ENV, the named
+                // variable's value instead, so a test can see the environment the agent got.
+                let echoed = env::var("MOCK_ACP_ECHO_ENV")
+                    .ok()
+                    .map(|name| env::var(name).unwrap_or_else(|_| "<unset>".to_string()));
+                let chunks: Vec<String> = match echoed {
+                    Some(value) => vec![value],
+                    None => vec!["hello ".to_string(), "world".to_string()],
+                };
+                for chunk in chunks {
                     let upd = json!({
                         "jsonrpc": "2.0",
                         "method": "session/update",
                         "params": {
                             "sessionId": sess,
                             "update": {
-                                "kind": "agent_message_chunk",
+                                "sessionUpdate": "agent_message_chunk",
                                 "content": { "type": "text", "text": chunk },
                             },
                         },
@@ -196,6 +208,9 @@ fn main() {
                 });
                 writeln!(stdout, "{resp}").ok();
                 stdout.flush().ok();
+                if env::var("MOCK_ACP_EXIT_AFTER_PROMPT").is_ok_and(|v| v == "1") {
+                    return;
+                }
             }
             _ => {
                 let resp = json!({
