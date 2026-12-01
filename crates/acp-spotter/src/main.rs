@@ -56,6 +56,20 @@ fn main() -> Result<()> {
                 }
             }
         }
+        Some(Command::Connect { url, token_command }) => {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            match runtime.block_on(acp_spotter::connect::run(
+                acp_spotter::connect::ConnectArgs { url, token_command },
+            )) {
+                Ok(code) => std::process::exit(code),
+                Err(err) => {
+                    eprintln!("acp-spotter connect: {err:#}");
+                    std::process::exit(1);
+                }
+            }
+        }
         Some(Command::Drain { socket, within }) => match launch::drain(&socket, within) {
             Ok(seq) => {
                 println!("drained; the journal ends at {seq}");

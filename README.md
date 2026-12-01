@@ -25,7 +25,7 @@ the fail-closed blocking of `fs/*` and `terminal/*` requests are its work. The g
 history keeps every upstream commit with its author. acp-mux's Rooms layer is not
 part of Spotter (see [CHANGELOG.md](CHANGELOG.md)).
 
-## What Spotter adds (planned)
+## What Spotter adds
 
 See [SPEC.md](SPEC.md) for the rules and their status. In short:
 
@@ -46,7 +46,25 @@ See [SPEC.md](SPEC.md) for the rules and their status. In short:
   and [docs/protocol.md](docs/protocol.md)). A launcher starts the agent with a
   connected socket as its stdio, so the agent stays in its caller's process tree
   and environment, and Spotter runs as an unprivileged user of its own.
-- **Plain command-line tools** wrapped as ACP agents.
+- **Plain command-line tools** as sessions (built, SPT-8): `acp-spotter launch --plain [--pty]
+  -- make test` streams a program's output to everyone watching, its exit settling the prompt.
+- **Prompts that take turns** (built, SPT-7), each shown to everyone with its author; permission
+  requests offered only to those who may answer (SPT-13); bounded queues and reads (SPT-14); a
+  late joiner's replay read from the journal (SPT-17); `drain` (SPT-9); the operator as a client
+  on its own socket (SPT-16).
+- **A desktop bridge** (built, SPT-10): `acp-spotter connect <url> --token-command <cmd>` is a
+  stdio ACP agent a desktop client runs locally; it joins the shared session with a join from the
+  command (never logged or stored) and offers the server nothing on the person's machine (no
+  `fs`, `terminal` or `elicitation`).
+
+### Clients tested with the bridge
+
+- **The official ACP TypeScript SDK's client** (`@agentclientprotocol/sdk` 2.12.0), driving
+  `acp-spotter connect` as its agent: `initialize`, `session/new` (answered with the live
+  session), a prompt and its streamed answer (`crates/acp-spotter/tests/clients/acp-sdk.mjs`, run
+  by `tests/connect.rs` when `ACP_SDK_DIR` is set).
+- **Desktop applications** (Zed, Mirador) are **not tested yet**: each answers `session/new`
+  differently on attach (SPEC R-SPT-12), so each is to be tried and recorded here.
 
 ## Build and run
 
