@@ -505,6 +505,12 @@ async fn ws_out_task(
                     tracing::warn!(%mux, %peer_id, error = %err, "non-UTF8 agent stdout line; dropped");
                 }
             },
+            OutMsg::Replay { dir, upto } => {
+                if let Err(err) = replay_from_journal(&mut ws_sink, &dir, upto).await {
+                    tracing::debug!(%mux, %peer_id, error = %err, "ws_out: replay ended");
+                    return;
+                }
+            }
             OutMsg::Close { code, reason } => {
                 tracing::info!(%mux, %peer_id, code, %reason, "ws_out: structured close");
                 let _ = ws_sink
@@ -519,6 +525,34 @@ async fn ws_out_task(
     }
     tracing::debug!(%mux, %peer_id, "ws_out: outbound channel closed");
     let _ = ws_sink.close().await;
+}
+
+/// Stream the journal's records up to `upto` to a client, as the live session showed them
+/// (SPEC R-SPT-16), at the pace the client reads.
+async fn replay_from_journal(
+    ws_sink: &mut SplitSink<WebSocket, Message>,
+    dir: &std::path::Path,
+    upto: u64,
+) -> anyhow::Result<()> {
+    use tokio::io::AsyncBufReadExt;
+    for seg in crate::replay::segments(dir)? {
+        let file = tokio::fs::File::open(&seg).await?;
+        let mut lines = tokio::io::BufReader::new(file).lines();
+        while let Some(line) = lines.next_line().await? {
+            let Ok(record) = serde_json::from_str::<serde_json::Value>(&line) else {
+                continue;
+            };
+            if record["seq"].as_u64().is_none_or(|seq| seq > upto) {
+                return Ok(());
+            }
+            for frame in crate::replay::frames_for(&record) {
+                ws_sink
+                    .send(Message::Text(frame.to_string().into()))
+                    .await?;
+            }
+        }
+    }
+    Ok(())
 }
 
 struct ValidatedAttach {

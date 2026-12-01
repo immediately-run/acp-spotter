@@ -17,7 +17,17 @@ use crate::authority::Authority;
 #[derive(Debug, Clone)]
 pub enum OutMsg {
     Frame(Bytes),
-    Close { code: u16, reason: String },
+    Close {
+        code: u16,
+        reason: String,
+    },
+    /// Replay the journal in `dir` up to record `upto` before anything queued after this
+    /// (SPEC R-SPT-16): the writer streams it from disk at the client's pace, so a long history
+    /// never sits in the queue.
+    Replay {
+        dir: std::path::PathBuf,
+        upto: u64,
+    },
 }
 
 impl From<Bytes> for OutMsg {

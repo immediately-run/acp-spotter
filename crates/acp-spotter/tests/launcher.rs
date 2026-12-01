@@ -801,3 +801,110 @@ async fn person_slots_are_capped_and_the_operator_still_gets_in() {
     server.open_launch_window();
     drop(idle);
 }
+
+/// Every frame `ws` gets within `quiet` of the last one.
+async fn frames_until_quiet(ws: &mut Ws, quiet: Duration) -> Vec<Value> {
+    use futures::StreamExt;
+    let mut got = Vec::new();
+    while let Ok(Some(Ok(msg))) = tokio::time::timeout(quiet, ws.next()).await {
+        if let tokio_tungstenite::tungstenite::Message::Text(t) = msg {
+            got.push(serde_json::from_str(t.as_str()).unwrap());
+        }
+    }
+    got
+}
+
+fn chunk_texts(frames: &[Value], kind: &str) -> Vec<String> {
+    frames
+        .iter()
+        .filter(|f| f["params"]["update"]["sessionUpdate"] == kind)
+        .map(|f| {
+            f["params"]["update"]["content"]["text"]
+                .as_str()
+                .unwrap_or("")
+                .to_string()
+        })
+        .collect()
+}
+
+/// SPEC R-SPT-16: a client joining after a turn sees it, read from the journal: the launch's
+/// prompt echoed with its author, and the agent's answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_joining_after_a_turn_sees_it_from_the_journal() {
+    let server = Server::start("replay-after");
+    server.open_launch_window();
+    assert_eq!(
+        run(server.launch(Some("first words"), &[])).status.code(),
+        Some(0)
+    );
+    let mut ws = connect_with(
+        server.port,
+        "mux=leg-1",
+        Some(join_frame(&join("vera", "view", 600))),
+    )
+    .await
+    .unwrap();
+    let got = frames_until_quiet(&mut ws, Duration::from_millis(800)).await;
+    assert_eq!(chunk_texts(&got, "user_message_chunk"), ["first words"]);
+    let echo = got
+        .iter()
+        .find(|f| f["params"]["update"]["sessionUpdate"] == "user_message_chunk")
+        .unwrap();
+    assert_eq!(
+        echo["params"]["update"]["_meta"]["spotter"]["author"]["sub"],
+        "leg-script"
+    );
+    assert_eq!(chunk_texts(&got, "agent_message_chunk").len(), 1, "{got:?}");
+}
+
+/// SPEC R-SPT-16: a client joining mid-turn sees the start from the journal and what follows
+/// live, each once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_joining_mid_turn_sees_every_update_once() {
+    let server = Server::start("replay-mid");
+    server.open_launch_window();
+    assert_eq!(
+        run(server.launch(None, &[("MOCK_ACP_PROMPT_DELAY_MS", "700")]))
+            .status
+            .code(),
+        Some(0)
+    );
+    let port = server.port;
+    let prompt = |id: u64, text: &str| {
+        json!({"jsonrpc": "2.0", "id": id, "method": "session/prompt",
+        "params": {"sessionId": "sess-mock", "prompt": [{"type": "text", "text": text}]}})
+    };
+    let mut sam = connect_with(
+        port,
+        "mux=leg-1",
+        Some(join_frame(&join("sam", "steer", 600))),
+    )
+    .await
+    .unwrap();
+    send(&mut sam, prompt(1, "one")).await;
+    // Vera joins while the first turn is still running.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let mut vera = connect_with(
+        port,
+        "mux=leg-1",
+        Some(join_frame(&join("vera", "view", 600))),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        answer_to(&mut sam, 1).await["result"]["stopReason"],
+        "end_turn"
+    );
+    send(&mut sam, prompt(2, "two")).await;
+    assert_eq!(
+        answer_to(&mut sam, 2).await["result"]["stopReason"],
+        "end_turn"
+    );
+    let got = frames_until_quiet(&mut vera, Duration::from_millis(800)).await;
+    assert_eq!(
+        chunk_texts(&got, "user_message_chunk"),
+        ["one", "two"],
+        "{got:?}"
+    );
+    assert_eq!(chunk_texts(&got, "agent_message_chunk").len(), 2, "{got:?}");
+}

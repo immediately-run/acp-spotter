@@ -285,6 +285,11 @@ impl Journal {
         self.inner.lock().expect("journal").failed.clone()
     }
 
+    /// The journal's directory, for a replay read from it (SPEC R-SPT-16).
+    pub fn dir(&self) -> PathBuf {
+        self.inner.lock().expect("journal").dir.clone()
+    }
+
     /// Whether `spotter.end` has been written.
     pub fn ended(&self) -> bool {
         self.inner.lock().expect("journal").ended

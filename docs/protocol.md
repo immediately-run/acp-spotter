@@ -176,3 +176,13 @@ once and offers the request to no one) or `drain`.
 the live session: `load` replays the session's updates to that client first; another session id
 is answered `-32002`. `_spotter/attach` and `_spotter/detach` are acp-mux's `session/attach` and
 `session/detach`; `historyPolicy` `after_message` is refused `-33004`.
+
+## A joining client's replay
+
+SPEC R-SPT-16; built by [SPT-17](../tickets/SPT-17.md). In launcher mode a client that joins
+receives, before anything live, the journal's records up to the moment it joined, as the live
+session showed them: the agent's `session/update` notifications, each prompt echoed with its
+author, `_spotter/input` for other inputs, and `_spotter/request_resolved` for each answered
+permission request. Pending permission requests then follow, to a client that may answer them.
+`?replay=skip` leaves the replay out. `session/load` and `session/attach` with `historyPolicy`
+`full` replay the same records before their answer, whose `history` is then absent.

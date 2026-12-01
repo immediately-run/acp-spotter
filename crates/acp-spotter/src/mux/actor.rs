@@ -290,7 +290,15 @@ impl MuxCore {
             return Err(AttachError::PeerIdInUse);
         }
         let suppress_legacy_replay = subscriber.suppress_legacy_replay;
-        let snapshot: Vec<ReplayEntry> = if suppress_legacy_replay {
+        // In launcher mode the replay is the journal's, streamed by the client's writer up to
+        // where the journal stands now; nothing is held in memory for it (SPEC R-SPT-16).
+        if let Some(marker) = self.replay_marker()
+            && !suppress_legacy_replay
+            && subscriber.peer_id != crate::launcher::LAUNCH_PEER_ID
+        {
+            let _ = subscriber.outbound.send(marker);
+        }
+        let snapshot: Vec<ReplayEntry> = if suppress_legacy_replay || self.journal.is_some() {
             Vec::new()
         } else {
             self.replay_log
@@ -778,6 +786,14 @@ impl MuxCore {
         ext.on_request_forwarded(&mut MuxCtx::new(self), peer_id, mux_id, &req);
     }
 
+    /// A replay of the journal up to its last record, when there is a journal.
+    fn replay_marker(&self) -> Option<OutMsg> {
+        self.journal.as_ref().map(|j| OutMsg::Replay {
+            dir: j.dir(),
+            upto: j.seq(),
+        })
+    }
+
     /// `session/load` (the history so far, then the answer) or `session/resume` (the answer
     /// alone), for the live session only, from the server's own state.
     fn answer_load(&mut self, peer_id: &str, req: IncomingRequest) {
@@ -797,7 +813,13 @@ impl MuxCore {
             );
             return;
         }
-        if req.method == "session/load" {
+        if req.method == "session/load"
+            && let Some(marker) = self.replay_marker()
+        {
+            if let Some(sub) = self.subscribers.get(peer_id) {
+                let _ = sub.outbound.send(marker);
+            }
+        } else if req.method == "session/load" {
             let frames: Vec<Bytes> = self
                 .replay_log
                 .iter()
@@ -1363,6 +1385,18 @@ impl MuxCore {
         let connected_clients = self.connected_clients();
         let history = match effective_policy {
             HistoryPolicy::None => None,
+            // In launcher mode the history is the journal's, replayed to the client before the
+            // answer rather than held in it (SPEC R-SPT-16).
+            HistoryPolicy::Full | HistoryPolicy::FullLineage | HistoryPolicy::AfterMessage
+                if self.journal.is_some() =>
+            {
+                if let (Some(marker), Some(sub)) =
+                    (self.replay_marker(), self.subscribers.get(peer_id))
+                {
+                    let _ = sub.outbound.send(marker);
+                }
+                None
+            }
             HistoryPolicy::Full | HistoryPolicy::FullLineage | HistoryPolicy::AfterMessage => {
                 Some(self.history_full())
             }
