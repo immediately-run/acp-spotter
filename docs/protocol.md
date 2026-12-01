@@ -211,3 +211,20 @@ stream in `from`. A `session/cancel` closes stdin and writes `_spotter/interrupt
 `{"stopReason": "end_turn" | "cancelled", "_meta": {"spotter": {"exit": n, "signal": n}}}`, and
 `launch` exits with the program's own code. With `--pty` the program runs on a pseudo-terminal and
 its output arrives merged as `stdout`.
+
+## The desktop bridge
+
+SPEC R-SPT-11; built by [SPT-10](../tickets/SPT-10.md).
+
+```sh
+acp-spotter connect wss://<host>/acp?mux=<mux id> --token-command '<command that prints a join>'
+```
+
+Configured as a desktop client's agent command, the bridge runs the token command with `sh -c`
+(its output held in memory only: never logged, never on disk, never in the bridge's argv), opens
+the WebSocket, sends `{"_spotter/join": <join>}` as its first frame, then relays newline-delimited
+JSON-RPC between its stdin and stdout and the session, each line at most 1 MiB. It removes `fs`,
+`terminal` and `elicitation` from the client's `initialize`, and answers any `fs/*`, `terminal/*`
+or elicitation request from the server `-32601` itself. It exits 0 when the client closes stdin or
+the session closes normally (1000), and 1 otherwise, printing the close code (4401 for a refused
+join).

@@ -160,7 +160,7 @@ to run; it makes a session safe to share, as far as §12 says.
   the configuration (Baton's autonomous legs) is view for every person whatever the join says,
   and the agent's permission requests there are answered by the configured default,
   synchronously, before any client sees them, and offered to no one.
-- **R-SPT-11 (the bridge).** `planned` `acp-spotter connect <url> --token-command <cmd>` is a stdio
+- **R-SPT-11 (the bridge).** `built` (SPT-10; tested with the ACP TypeScript SDK's client, desktop applications not yet: README) `acp-spotter connect <url> --token-command <cmd>` is a stdio
   ACP agent for desktop clients: it runs the command to obtain a join (never logged, never written
   to disk, never in its own argv), connects, sends it, then relays. It enforces on its own side
   what the server does: it removes `fs`, `terminal` and `elicitation` from the client's

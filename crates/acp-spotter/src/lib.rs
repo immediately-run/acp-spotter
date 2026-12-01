@@ -4,6 +4,7 @@ pub mod attach;
 pub mod authority;
 pub mod cli;
 pub mod config;
+pub mod connect;
 pub mod extension;
 pub mod join;
 pub mod journal;

@@ -214,6 +214,15 @@ pub enum Command {
         #[arg(last = true, required = true, value_name = "AGENT")]
         argv: Vec<String>,
     },
+    /// The desktop bridge: a stdio ACP agent that joins a shared session (SPEC R-SPT-11).
+    /// Configure it as a desktop client's agent command.
+    Connect {
+        /// The session's WebSocket, `wss://<host>/acp?mux=<mux id>`.
+        url: String,
+        /// A shell command that prints a join on stdout; its output is never logged or stored.
+        #[arg(long, value_name = "CMD")]
+        token_command: String,
+    },
     /// Drain the session: refuse new input, cancel what is pending, end the journal with
     /// `spotter.end`, have the keeper stop the agent, and let the server exit (SPEC R-SPT-23).
     /// Prints the journal's last sequence number.
