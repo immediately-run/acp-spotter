@@ -1,9 +1,10 @@
 ---
 id: SPT-14
 title: "SPT-14 — Bounds: queues, frames, lines and connections"
-status: available
+status: done
 depends_on: [SPT-4]
 description: "Bound every queue and read: per-client send queues (1024 frames or 16 MiB, then close 4429), client frames (1 MiB, 4413), agent lines (8 MiB, discarded with a note), and connections per transport (32 person, 16 local, 4 operator with one kept free)."
+updated: 2026-12-01
 ---
 
 **Brief:** the owner, 2026-12-01 (in a Claude Code session): "I'd fork acp-mux as spotter ( with proper attribution, of course), add what we need, and release it. Under the same MIT license." Filed from SPT-2's review ([the record](../docs/review/2026-12-01-spt-2.md)).
@@ -36,8 +37,10 @@ A client that never reads; a 2 GB agent line; 1000 connections holding their joi
 
 ### Exit criteria
 
-- [ ] The tests pass; clippy and fmt clean; R-SPT-29 marked built.
+- [x] The tests pass; clippy and fmt clean; R-SPT-29 marked built.
 
 ## Status
 
 _filed 2026-12-01._
+
+_2026-12-01: done._

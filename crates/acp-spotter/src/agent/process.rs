@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use tokio::io::AsyncWrite;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
@@ -205,6 +205,77 @@ enum PumpMode {
     Lossy,
 }
 
+/// The longest line the server takes from an agent (SPEC R-SPT-29).
+pub const AGENT_LINE_MAX: usize = 8 * 1024 * 1024;
+/// What stands for a line over the bound: not JSON, so it is refused and journalled with its
+/// length, never its content.
+pub const OVERSIZE_PREFIX: &[u8] = b"\0spotter:oversized:";
+
+pub fn oversize_marker(len: usize) -> Vec<u8> {
+    let mut m = OVERSIZE_PREFIX.to_vec();
+    m.extend_from_slice(len.to_string().as_bytes());
+    m
+}
+
+/// The length of a discarded line, if `line` is the marker for one.
+pub fn oversize_len(line: &[u8]) -> Option<usize> {
+    std::str::from_utf8(line.strip_prefix(OVERSIZE_PREFIX)?)
+        .ok()?
+        .parse()
+        .ok()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Line {
+    /// The line, its newline included, is in the buffer.
+    Whole,
+    /// The line was longer than the bound and was read and discarded; its length.
+    Over(usize),
+}
+
+/// Read one line into `buf`, holding at most `max` bytes of it: a longer line is read through to
+/// its newline and discarded, never held. `None` at the end of the stream.
+pub async fn read_line_bounded<R>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max: usize,
+) -> std::io::Result<Option<Line>>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    use tokio::io::AsyncBufReadExt;
+    let mut total = 0usize;
+    let mut over = false;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(match (total, over) {
+                (0, _) => None,
+                (n, true) => Some(Line::Over(n)),
+                (_, false) => Some(Line::Whole),
+            });
+        }
+        let (take, done) = match available.iter().position(|b| *b == b'\n') {
+            Some(i) => (i + 1, true),
+            None => (available.len(), false),
+        };
+        if !over {
+            if buf.len() + take <= max {
+                buf.extend_from_slice(&available[..take]);
+            } else {
+                over = true;
+                buf.clear();
+                buf.shrink_to(4096);
+            }
+        }
+        total += take;
+        reader.consume(take);
+        if done {
+            return Ok(Some(if over { Line::Over(total) } else { Line::Whole }));
+        }
+    }
+}
+
 async fn pump_lines<R>(reader: R, tx: mpsc::Sender<Vec<u8>>, stream: &'static str, mode: PumpMode)
 where
     R: tokio::io::AsyncRead + Unpin,
@@ -214,9 +285,23 @@ where
     let mut dropped: u64 = 0;
     loop {
         buf.clear();
-        match reader.read_until(b'\n', &mut buf).await {
-            Ok(0) => break,
-            Ok(_) => {
+        match read_line_bounded(&mut reader, &mut buf, AGENT_LINE_MAX).await {
+            Ok(None) => break,
+            Ok(Some(Line::Over(len))) => {
+                // Discarded up to its newline; the actor journals that it was (SPEC R-SPT-29).
+                let marker = oversize_marker(len);
+                let sent = match mode {
+                    PumpMode::Blocking => tx.send(marker).await.is_ok(),
+                    PumpMode::Lossy => !matches!(
+                        tx.try_send(marker),
+                        Err(mpsc::error::TrySendError::Closed(_))
+                    ),
+                };
+                if !sent {
+                    break;
+                }
+            }
+            Ok(Some(Line::Whole)) => {
                 let mut line = std::mem::take(&mut buf);
                 if line.ends_with(b"\n") {
                     line.pop();
@@ -332,5 +417,38 @@ mod tests {
             .await
             .expect("spawn sleep");
         proc.shutdown(Duration::from_millis(200)).await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod bounded_tests {
+    use super::*;
+
+    /// SPEC R-SPT-29: a line over the bound is discarded up to its newline, never held, and the
+    /// next line reads whole.
+    #[tokio::test]
+    async fn a_line_over_the_bound_is_discarded_to_its_newline() {
+        let mut input: Vec<u8> = vec![b'a'; 1000];
+        input.push(b'\n');
+        input.extend_from_slice(b"{\"ok\":1}\n");
+        let mut reader = tokio::io::BufReader::with_capacity(64, &input[..]);
+        let mut buf = Vec::new();
+        assert_eq!(
+            read_line_bounded(&mut reader, &mut buf, 100).await.unwrap(),
+            Some(Line::Over(1001))
+        );
+        assert!(buf.len() <= 100);
+        buf.clear();
+        assert_eq!(
+            read_line_bounded(&mut reader, &mut buf, 100).await.unwrap(),
+            Some(Line::Whole)
+        );
+        assert_eq!(buf, b"{\"ok\":1}\n");
+        buf.clear();
+        assert_eq!(
+            read_line_bounded(&mut reader, &mut buf, 100).await.unwrap(),
+            None
+        );
+        assert_eq!(oversize_len(&oversize_marker(1001)), Some(1001));
     }
 }

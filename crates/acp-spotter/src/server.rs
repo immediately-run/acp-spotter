@@ -35,6 +35,40 @@ pub const CLOSE_CODE_TRY_AGAIN: u16 = 1013;
 /// WebSocket close codes for joins (SPEC R-SPT-28).
 pub const CLOSE_CODE_JOIN_REFUSED: u16 = 4401;
 pub const CLOSE_CODE_JOIN_EXPIRED: u16 = 4408;
+/// The largest frame a client may send (SPEC R-SPT-29), and the close for one that is larger.
+pub const CLIENT_FRAME_MAX: usize = 1024 * 1024;
+pub const CLOSE_CODE_TOO_BIG: u16 = 4413;
+/// Past this the WebSocket layer itself refuses a message, so none is ever held whole.
+const WS_MESSAGE_MAX: usize = 16 * 1024 * 1024;
+/// Person connections at once, joined or still in their join window (SPEC R-SPT-29).
+pub const PERSON_CONNECTIONS_MAX: usize = 32;
+
+/// A counted connection slot, given back when dropped.
+pub struct Slot(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Slot {
+    /// Take a slot of `max`, or `None` when they are all taken.
+    pub fn take(count: &Arc<std::sync::atomic::AtomicUsize>, max: usize) -> Option<Slot> {
+        use std::sync::atomic::Ordering;
+        let mut now = count.load(Ordering::Acquire);
+        loop {
+            if now >= max {
+                return None;
+            }
+            match count.compare_exchange(now, now + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(Slot(Arc::clone(count))),
+                Err(seen) => now = seen,
+            }
+        }
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 /// How long a client has to send its join (SPEC R-SPT-9).
 pub const JOIN_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -46,6 +80,8 @@ pub struct PersonJoins {
     pub steer_modes: Arc<Vec<String>>,
     pub steer_config_options: Arc<Vec<String>>,
     pub connections: std::sync::atomic::AtomicU64,
+    /// Person connections open now, for R-SPT-29's cap.
+    pub open: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[derive(Clone)]
@@ -165,7 +201,9 @@ async fn acp_attach(
     Query(q): Query<AttachQuery>,
     ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_attach(state, q, socket))
+    ws.max_message_size(WS_MESSAGE_MAX)
+        .max_frame_size(WS_MESSAGE_MAX)
+        .on_upgrade(move |socket| handle_attach(state, q, socket))
 }
 
 async fn handle_attach(state: AppState, q: AttachQuery, mut socket: WebSocket) {
@@ -188,7 +226,7 @@ async fn handle_attach(state: AppState, q: AttachQuery, mut socket: WebSocket) {
         skip_legacy_replay,
     } = validated;
 
-    let (outbound_tx, outbound_rx) = mpsc::unbounded_channel::<OutMsg>();
+    let (outbound_tx, outbound_rx) = crate::subscriber::outbound_channel();
     let subscriber = Subscriber::new(
         peer_id.clone(),
         peer_name,
@@ -213,6 +251,12 @@ async fn handle_join(
     q: AttachQuery,
     mut socket: WebSocket,
 ) {
+    // A person's slot is taken before the join is read, so peers holding their join window
+    // count too, and is held for the connection's life (SPEC R-SPT-29).
+    let Some(_slot) = Slot::take(&joins.open, PERSON_CONNECTIONS_MAX) else {
+        close_with(&mut socket, CLOSE_CODE_TRY_AGAIN, "too many connections").await;
+        return;
+    };
     if q.join.is_some() || q.token.is_some() {
         close_with(
             &mut socket,
@@ -276,7 +320,7 @@ async fn handle_join(
         steer_modes: Arc::clone(&joins.steer_modes),
         steer_config_options: Arc::clone(&joins.steer_config_options),
     });
-    let (outbound_tx, outbound_rx) = mpsc::unbounded_channel::<OutMsg>();
+    let (outbound_tx, outbound_rx) = crate::subscriber::outbound_channel();
     let expire_tx = outbound_tx.clone();
     let subscriber = Subscriber::new(
         peer_id.clone(),
@@ -348,19 +392,20 @@ async fn attach_or_close(
 async fn run_connection(
     handle: crate::mux::MuxHandle,
     socket: WebSocket,
-    outbound_rx: mpsc::UnboundedReceiver<OutMsg>,
+    outbound_rx: crate::subscriber::OutboundRx,
     peer_id: String,
     mux: String,
 ) {
     let (ws_sink, ws_stream) = socket.split();
     let in_mux_tx = handle.tx.clone();
+    let in_closer = handle.clone();
     let in_peer_id = peer_id.clone();
     let out_peer_id = peer_id.clone();
     let in_mux = mux.clone();
     let out_mux = mux.clone();
 
     tokio::select! {
-        _ = ws_in_task(ws_stream, in_peer_id, in_mux_tx, in_mux) => {},
+        _ = ws_in_task(ws_stream, in_peer_id, in_mux_tx, in_mux, in_closer) => {},
         _ = ws_out_task(ws_sink, outbound_rx, out_peer_id, out_mux) => {},
     }
 
@@ -378,8 +423,28 @@ async fn ws_in_task(
     peer_id: String,
     mux_tx: mpsc::Sender<MuxMsg>,
     mux: String,
+    handle: crate::mux::MuxHandle,
 ) {
     while let Some(msg) = ws_stream.next().await {
+        // A frame over the bound closes the client (SPEC R-SPT-29): the close goes out through
+        // its own queue, and this side waits for the writer to send it.
+        let size = match &msg {
+            Ok(Message::Text(t)) => t.len(),
+            Ok(Message::Binary(b)) => b.len(),
+            _ => 0,
+        };
+        if size > CLIENT_FRAME_MAX {
+            tracing::warn!(%mux, %peer_id, size, "client frame over 1 MiB; closing");
+            let _ = handle
+                .tx
+                .send(MuxMsg::CloseClient {
+                    peer_id: peer_id.clone(),
+                    code: CLOSE_CODE_TOO_BIG,
+                    reason: "a frame over 1 MiB".into(),
+                })
+                .await;
+            std::future::pending::<()>().await;
+        }
         match msg {
             Ok(Message::Text(t)) => {
                 let bytes = strip_trailing_newline(t.as_bytes());
@@ -423,7 +488,7 @@ async fn ws_in_task(
 
 async fn ws_out_task(
     mut ws_sink: SplitSink<WebSocket, Message>,
-    mut outbound_rx: mpsc::UnboundedReceiver<OutMsg>,
+    mut outbound_rx: crate::subscriber::OutboundRx,
     peer_id: String,
     mux: String,
 ) {

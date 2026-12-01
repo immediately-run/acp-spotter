@@ -69,6 +69,12 @@ pub enum MuxMsg {
     AgentStderrLine(Vec<u8>),
     AgentDied,
     ExtensionWake(Vec<u8>),
+    /// Close one client with a code (a frame over the bound, SPEC R-SPT-29).
+    CloseClient {
+        peer_id: String,
+        code: u16,
+        reason: String,
+    },
     /// Drain the session (SPEC R-SPT-23): refuse new input, cancel what is pending, and end the
     /// journal by `deadline`. `ack` gets the journal's last sequence number.
     Drain {
@@ -892,6 +898,10 @@ impl MuxCore {
     /// serialization, never the agent's bytes ([SPT-12](../../../../tickets/SPT-12.md); SPEC
     /// R-SPT-12).
     fn handle_agent_line(&mut self, ext: &mut dyn MuxExtension, line: Vec<u8>) {
+        if let Some(len) = crate::agent::process::oversize_len(&line) {
+            self.refuse_agent_line(len, "a line over 8 MiB, discarded to its newline");
+            return;
+        }
         let frame = match Incoming::parse(&line) {
             // Only the server writes `_meta.spotter` (SPEC R-SPT-8; [SPT-4](../../../../tickets/SPT-4.md)).
             Ok(f) => strip_frame_spotter_meta(f),
@@ -1727,7 +1737,10 @@ async fn run_mux(
                         mux.core.handle_agent_line(&mut *mux.ext, line);
                     }
                     MuxMsg::AgentStderrLine(line) => {
-                        let text = String::from_utf8_lossy(&line);
+                        let text = match crate::agent::process::oversize_len(&line) {
+                            Some(len) => format!("[spotter: a stderr line of {len} bytes, over 8 MiB, was discarded]").into(),
+                            None => String::from_utf8_lossy(&line),
+                        };
                         tracing::debug!(target: "agent_stderr", mux = %mux.core.mux_id, line = %text);
                         mux.core.journal(kind::AGENT_STDERR, None, None, json!({"text": text}), false);
                     }
@@ -1740,6 +1753,11 @@ async fn run_mux(
                     }
                     MuxMsg::ExtensionWake(payload) => {
                         mux.ext.on_wake(&mut MuxCtx::new(&mut mux.core), payload);
+                    }
+                    MuxMsg::CloseClient { peer_id, code, reason } => {
+                        if let Some(sub) = mux.core.subscribers.get(&peer_id) {
+                            let _ = sub.outbound.send(OutMsg::Close { code, reason });
+                        }
                     }
                     MuxMsg::Drain { deadline, ack } => {
                         if drain.is_none() {
@@ -2045,15 +2063,15 @@ mod tests {
         )
     }
 
-    fn test_subscriber(peer_id: &str) -> (Subscriber, mpsc::UnboundedReceiver<OutMsg>) {
-        let (tx, rx) = mpsc::unbounded_channel();
+    fn test_subscriber(peer_id: &str) -> (Subscriber, crate::subscriber::OutboundRx) {
+        let (tx, rx) = crate::subscriber::outbound_channel();
         (
             Subscriber::new(peer_id.to_string(), None, None, false, tx),
             rx,
         )
     }
 
-    fn recv_json(rx: &mut mpsc::UnboundedReceiver<OutMsg>) -> Value {
+    fn recv_json(rx: &mut crate::subscriber::OutboundRx) -> Value {
         let msg = rx.try_recv().expect("outbound frame");
         let OutMsg::Frame(bytes) = msg else {
             panic!("expected frame");
@@ -2317,7 +2335,7 @@ mod tests {
     fn governed(
         peer_id: &str,
         mode: crate::authority::Mode,
-    ) -> (Subscriber, mpsc::UnboundedReceiver<OutMsg>) {
+    ) -> (Subscriber, crate::subscriber::OutboundRx) {
         let (sub, rx) = test_subscriber(peer_id);
         let who = crate::authority::Authority {
             class: crate::authority::AuthorClass::Person,
@@ -2332,7 +2350,7 @@ mod tests {
     const PERM: &[u8] = br#"{"jsonrpc":"2.0","id":"perm-1","method":"session/request_permission","params":{"sessionId":"s1","options":[{"optionId":"yes","kind":"allow_once","name":"Yes"},{"optionId":"no","kind":"reject_once","name":"No"}]}}"#;
 
     /// Every frame `rx` holds now, as JSON.
-    fn drain_rx(rx: &mut mpsc::UnboundedReceiver<OutMsg>) -> Vec<Value> {
+    fn drain_rx(rx: &mut crate::subscriber::OutboundRx) -> Vec<Value> {
         let mut out = Vec::new();
         while let Ok(OutMsg::Frame(b)) = rx.try_recv() {
             out.push(serde_json::from_slice(&b).unwrap());

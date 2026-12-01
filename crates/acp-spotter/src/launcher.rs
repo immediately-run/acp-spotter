@@ -45,7 +45,16 @@ pub struct Launcher {
     journal: Journal,
     /// Told once a drain has ended the journal: the server then exits (SPEC R-SPT-23).
     shutdown: tokio::sync::Notify,
+    /// Connections open on each socket, for R-SPT-29's caps.
+    operator_open: Arc<std::sync::atomic::AtomicUsize>,
+    local_open: Arc<std::sync::atomic::AtomicUsize>,
 }
+
+/// Operator connections at once (SPEC R-SPT-29). Requests on it are short; one slot of the four
+/// stays free for `drain` once the operator's long-lived ACP connection exists (SPT-16).
+pub const OPERATOR_CONNECTIONS_MAX: usize = 4;
+/// Local connections in their first-line window at once: a launch, its two streams, and room.
+pub const LOCAL_CONNECTIONS_MAX: usize = 16;
 
 #[derive(Default)]
 struct LaunchState {
@@ -85,6 +94,8 @@ impl Launcher {
             state: Mutex::new(LaunchState::default()),
             journal,
             shutdown: tokio::sync::Notify::new(),
+            operator_open: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            local_open: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         })
     }
 
@@ -134,8 +145,15 @@ impl Launcher {
                 tracing::warn!(uid, "operator socket: uid not an operator; closed");
                 continue;
             }
+            let Some(slot) =
+                crate::server::Slot::take(&self.operator_open, OPERATOR_CONNECTIONS_MAX)
+            else {
+                tracing::warn!("operator socket: too many connections; closed");
+                continue;
+            };
             let me = Arc::clone(&self);
             tokio::spawn(async move {
+                let _slot = slot;
                 if let Err(err) = me.serve_operator(stream).await {
                     tracing::debug!(error = %err, "operator connection ended");
                 }
@@ -268,8 +286,16 @@ impl Launcher {
                 tracing::warn!("local connection without a pid; closed");
                 continue;
             };
+            // Counted until its first line is answered (a launch, a hello): a peer holding the
+            // window holds a slot (SPEC R-SPT-29).
+            let Some(slot) = crate::server::Slot::take(&self.local_open, LOCAL_CONNECTIONS_MAX)
+            else {
+                tracing::warn!("local socket: too many connections; closed");
+                continue;
+            };
             let me = Arc::clone(&self);
             tokio::spawn(async move {
+                let _slot = slot;
                 if let Err(err) = me.serve_local(stream, pid).await {
                     tracing::warn!(error = %err, pid, "local connection refused");
                 }
@@ -452,7 +478,7 @@ impl Launcher {
             // does. Asking from here, the actor's shutdown, could overtake the settlement.
             Box::new(|| {}),
         );
-        let (out_tx, out_rx) = mpsc::unbounded_channel();
+        let (out_tx, out_rx) = crate::subscriber::outbound_channel();
         let subscriber = Subscriber::new(
             LAUNCH_PEER_ID.to_string(),
             Some("launch".to_string()),
@@ -570,7 +596,7 @@ fn parse_launch(params: &Value) -> Result<ParsedLaunch, String> {
 /// prompt, whose message text is streamed back to the launcher (SPEC R-SPT-4, R-SPT-6).
 async fn run_launch_client(
     handle: MuxHandle,
-    mut out_rx: mpsc::UnboundedReceiver<OutMsg>,
+    mut out_rx: crate::subscriber::OutboundRx,
     control: mpsc::UnboundedSender<String>,
     cwd: String,
     prompt: Option<Vec<Value>>,
@@ -677,7 +703,7 @@ async fn run_launch_client(
 
 /// Wait for the response to request `id`, streaming agent message text to `output` meanwhile.
 async fn await_response(
-    out_rx: &mut mpsc::UnboundedReceiver<OutMsg>,
+    out_rx: &mut crate::subscriber::OutboundRx,
     id: u64,
     output: Option<&mpsc::UnboundedSender<String>>,
 ) -> Result<Value, String> {
