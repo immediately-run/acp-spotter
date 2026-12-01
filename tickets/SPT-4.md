@@ -8,7 +8,7 @@ description: "Authenticate every client: the operator socket by peer uid, the We
 
 **Brief:** the owner, 2026-12-01 (in a Claude Code session): "I'd fork acp-mux as spotter ( with proper attribution, of course), add what we need, and release it. Under the same MIT license." and "Public is fine. acp-spotter Is a good name for disambiguating".
 
-**Spec:** SPEC R-SPT-7, R-SPT-8, R-SPT-9, R-SPT-10.
+**Spec:** SPEC R-SPT-7, R-SPT-8 (authors and labels; the echo is SPT-7's), R-SPT-9, R-SPT-10, R-SPT-28, R-SPT-32.
 
 **Depends on:** SPT-2, SPT-3.
 
@@ -18,10 +18,11 @@ acp-mux authenticates nobody: `peer_id` is whatever the client says, and anyone 
 
 ### What to build
 
-1. **The operator socket**: mode 0600, uid 0 or the configured operator uid, author `operator`.
-2. **Joins**: verify an EdDSA compact JWS against the configured public keys (`sub`, `mux`, `mode`, `exp` at most 15 minutes after `iat`, `jti` never seen twice), sent as the first WebSocket frame within 5 seconds; a join in the URL refused; a failed join closes the connection with no ACP answer. `peer_id` becomes a label.
-3. **Authors by transport**: every input's author from its connection; authors in `_meta` and agent-emitted `user_message_chunk`s dropped; the author echoed to other clients in `_meta.spotter.author`.
-4. **View and steer**: R-SPT-10, including `view-only` and the configured permission default.
+1. **The operator socket** (group `spotter-ops`, 0660, uid 0 or a configured operator uid) and **the HTTP surface**: exactly `/acp` and `/healthz` in the launcher mode, the configured mux id only.
+2. **Joins** (R-SPT-9): EdDSA by `kid` from configured keys, `aud` = the nonce, `iat` and clock checks, `jti` once, the 8 KiB first frame within 5 seconds, nothing sent before it verifies, closing at `exp`.
+3. **Authors** (R-SPT-8): from the transport; `_meta.spotter` stripped everywhere; labels made by the server.
+4. **The authority table** (R-SPT-32): every client message, by author and mode, forwarded rebuilt from allowlisted params, answered, refused or dropped; `view-only` (R-SPT-10).
+5. **Errors and close codes** (R-SPT-28).
 
 ### Trust
 

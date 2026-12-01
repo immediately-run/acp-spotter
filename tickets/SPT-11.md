@@ -2,7 +2,7 @@
 id: SPT-11
 title: "SPT-11 — ACP v2 behind a flag: negotiation beside v1, the new prompt lifecycle, child sessions for delegation"
 status: available
-depends_on: [SPT-2, SPT-7]
+depends_on: [SPT-2, SPT-6, SPT-7]
 tags: [later]
 description: "Negotiate ACP v2 only when the configuration allows it, with v1 beside it: v2's prompt lifecycle (a prompt returns a message id; the agent signals readiness) in place of the v1 queue, and delegated sessions announced as v2 child sessions."
 ---
@@ -11,7 +11,7 @@ description: "Negotiate ACP v2 only when the configuration allows it, with v1 be
 
 **Spec:** SPEC R-SPT-25; ACP v2 draft (2026-07-20): prompt lifecycle, subagents, transports.
 
-**Depends on:** SPT-2, SPT-7.
+**Depends on:** SPT-2, SPT-6, SPT-7.
 
 ### Why
 

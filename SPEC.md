@@ -1,295 +1,480 @@
 # SPEC — Spotter (`acp-spotter`)
 
-**Status:** draft for adversarial review, 2026-12-01. Each rule carries a status: `built`
-(acp-mux's core does it today), `partly` or `planned`. Rules are numbered `R-SPT-n`, never
-renumbered, amended in place. The design session this comes from is recorded in baton
-`spec/proposals/leg-sessions-acp.md` (the proposal for Baton's legs) and in the working draft
-it led to. Spotter is a fork of [acp-mux](https://github.com/lsaether/acp-mux) v0.1.3; what is
-`built` here is acp-mux's work.
+**Status:** draft, revised after its first adversarial review (SPT-2, 2026-12-01: a consistency
+and buildability review, and a security review). Each rule carries a status: `built` (the code
+does it today), `partly`, `planned`, or `withdrawn`. Rules are numbered `R-SPT-n`, never
+renumbered, amended in place; a withdrawn rule keeps its number. A rule marked **(owner)** holds a
+default the owner may still change (§14); a decision carries the owner's name and date. Spotter is a fork of
+[acp-mux](https://github.com/lsaether/acp-mux) v0.1.3; what is `built` here is acp-mux's work.
 
 ## 0. What Spotter is
 
-Spotter puts one live ACP agent process behind a multiplexer that several clients share:
-people in a browser or a desktop ACP client, an operator such as a CI runner, and processes
-on the same machine. Toward the agent it is the only ACP client. Toward everyone else it is
-an ACP agent exposing that one session.
+Spotter puts one live ACP agent process behind a multiplexer that several clients share: people
+in a browser or a desktop ACP client, an operator such as a CI runner, and processes on the same
+machine. Toward the agent it is the only ACP client. Toward everyone else it is an ACP agent
+exposing that one session.
 
-It promises four things beyond routing:
+It promises, within the limits §12 states:
 
-1. **Who sent each input is known**, and comes from how the input arrived, never from what
-   it says.
-2. **Secrets are masked** before any client, replay or record sees the agent's output.
-3. **The session is recorded** in an ordered journal that a host can follow live and resume
-   after a drop.
-4. **Spotter holds no more authority than it needs**: it starts no process, runs as its own
-   user, and makes no network call.
+1. **Who sent each input is known**, from how the input arrived, never from what it says.
+2. **Who may do what is a table**, by author and mode (§5), deny by default.
+3. **Secrets on a configured list are masked** before any client, replay or record sees them.
+4. **The session is recorded** in an ordered journal a host can follow live and verify.
+5. **The server holds no more authority than it needs**: it starts no process, runs as its own
+   user, makes no network call, and refuses an unsafe configuration.
 
-Spotter is not an agent, not an ACP client UI, and not a sandbox. It does not make an agent
-safe to run; it makes a session safe to share, within the limits §12 states.
+Spotter is not an agent, not an ACP client UI, and not a sandbox. It does not make an agent safe
+to run; it makes a session safe to share, as far as §12 says.
+
+**Scope of 0.1** (the owner, 2026-12-01): one agent session per Spotter server, ACP v1. Delegated sessions
+(children) and ACP v2 come later (R-SPT-25, R-SPT-31).
 
 ## 1. Terms
 
-- **Session**: one ACP session of one agent process. A **mux id** names one shared agent
-  process and its sessions (acp-mux's `?mux=<id>`).
-- **Client**: one connection to Spotter that speaks ACP as a client.
-- **Author class**: `operator`, `person` or `local` (R-SPT-8). Every input carries one.
-- **Join**: a signed token naming a person, a mux id and a mode (R-SPT-9).
-- **Mode**: `view` (receive everything, send nothing) or `steer` (also prompt, cancel,
-  change mode and answer permission requests).
-- **Launcher**: `acp-spotter launch`, which starts an agent with Spotter holding its stdio
+- **Server**: the `acp-spotter serve` process. The other subcommands (`launch`, `prompt`,
+  `follow`, `drain`, `connect`) are clients of it, and the rules about "Spotter" holding no
+  authority mean the server (R-SPT-1, R-SPT-3).
+- **Session**: the one ACP session of the agent the server attaches to. Its **mux id** is the
+  configured id (R-SPT-31).
+- **Client**: one connection that speaks ACP as a client: a person's WebSocket, the operator's
+  socket, or a local process.
+- **Author class**: `operator`, `person` or `local` (R-SPT-7). Every input carries one.
+- **Join**: a signed token naming a person, the mux id, the run's nonce and a mode (R-SPT-9).
+- **Mode**: `view` or `steer` (§5).
+- **Launcher**: `acp-spotter launch`, which starts the agent with the server holding its stdio
   (R-SPT-4). Its long-lived part is the **keeper**.
-- **Journal**: Spotter's record of a mux id's traffic (§7). A **follower** reads it.
-- **Embedding**: the system that runs Spotter and supplies its configuration, keys and
+- **Journal**: the server's record of the session (§7). A **follower** reads it.
+- **Embedding**: the system that runs Spotter and supplies its configuration, keys, users and
   follower, such as Fieldhouse's executor for Baton's legs (§11).
 
 ## 2. Process and privilege
 
-- **R-SPT-1 (Spotter starts no process).** `planned` In the launcher mode (R-SPT-4) Spotter
-  never spawns, signals or ptraces a process. It attaches to agents a launcher started. The
-  spawn mode acp-mux has (`--agent`, `--agent-cmd`) stays for local use, where Spotter and
-  the agent are one user's anyway, and an embedding that needs R-SPT-2's boundary never
-  enables it.
-- **R-SPT-2 (its own user).** `planned` Where an embedding asks for the boundary, Spotter runs
-  as a user of its own (`spotter` below) that no agent runs as: no sudo, no capabilities, no
-  setuid helpers. Its configuration, journal and operator socket belong to that user, at mode
-  0600 or 0700. It sets itself non-dumpable at start (`prctl(PR_SET_DUMPABLE, 0)`). The agents
-  run as another user (`agent` below).
-- **R-SPT-3 (no network client).** `built` Spotter opens no outbound connection. It listens
-  (R-SPT-7) and reads the files its configuration names.
+- **R-SPT-1 (the server starts no process).** `planned` In the launcher mode the server never
+  spawns, signals or ptraces a process. It attaches to the agent a launcher started (R-SPT-4).
+  acp-mux's spawn mode (`--agent`, `--agent-cmd`, and `/acp/sessions`, which spawns an agent per
+  request) is for local use only; the server refuses to start with it and the launcher mode
+  together (R-SPT-26).
+- **R-SPT-2 (its own user, its own directories).** `planned` Where the configuration asks for the
+  boundary (`boundary = true`), the server runs as a user of its own (`spotter`) that no agent
+  runs as: no sudo, no capabilities, no setuid helpers. It sets itself non-dumpable at start
+  (`prctl(PR_SET_DUMPABLE, 0)`). Its runtime directory and journal directory are created by root
+  before the server starts and owned by `spotter`; the server refuses to start if any ancestor of
+  either is writable by a user other than root or `spotter`, or if a path in either is a symlink.
+  It records the uids and whether the boundary holds in `spotter.start` (R-SPT-17).
+- **R-SPT-3 (no network client).** `built` The server opens no outbound connection. It listens
+  (R-SPT-7) and reads the files its configuration names. (`acp-spotter connect` is a client and
+  connects out, R-SPT-11.)
 
 ## 3. The agent side
 
-- **R-SPT-4 (the launcher).** `planned` `acp-spotter launch [--plain] --session-role <leg|child>
-  -- <argv>` runs as the agent's user and:
-  1. opens a control connection to the local socket (R-SPT-7) and sends `launch` with the
-     argv, cwd, the names and values of its environment, and its role. Spotter answers with a
-     launch id and the session's mux id, or refuses (a second leg agent; a child past the
-     bounds; the peer's uid not the configured agent uid);
-  2. opens two more connections, each starting with one hello line naming the launch id and
-     its stream, `stdio` or `stderr`;
+- **R-SPT-4 (the launcher).** `planned` `acp-spotter launch [--plain [--pty]] [--prompt-file
+  <path> | --prompt-stdin] -- <argv>` runs as the agent's user and:
+  1. opens a control connection to the local socket and sends `_spotter/launch` (R-SPT-27) with
+     the argv, the cwd, the class-7 entries of its environment (R-SPT-5) and the prompt, if any.
+     The server answers with a launch id (128 random bits) and the session id, or refuses:
+     - when a launch already holds the session (one per server, R-SPT-31);
+     - when the operator has not opened the launch window (`_spotter/expect_launch`, R-SPT-27),
+       or it has closed;
+     - when the peer's uid (`SO_PEERCRED`) is not the configured agent uid;
+  2. opens two more connections, each starting with one `_spotter/hello` naming the launch id and
+     its stream, `stdio` or `stderr`. A hello is accepted only from the control connection's own
+     peer pid and within 5 seconds of the launch's answer; otherwise the launch is void and its
+     connections closed. The keeper aborts and starts no agent if either hello is refused;
   3. starts the agent with the `stdio` connection as its stdin and stdout and the `stderr`
      connection as its stderr, then never reads or writes them;
-  4. stays the agent's parent: it reports the pid, forwards `SIGINT` and `SIGTERM`, and
-     reports the exit status on the control connection, then exits.
+  4. stays the agent's parent, in its caller's process group: it reports the pid, forwards
+     `SIGINT` and `SIGTERM`, stops the agent on `_spotter/stop`, and reports the exit status, then
+     exits. The foreground `launch` process returns when the first prompt settles (below) and
+     leaves the keeper running.
 
-  A hello naming an unknown or already bound launch id closes that connection. Spotter runs
-  `initialize` and `session/new` on the `stdio` connection and is from then on the agent's only
-  client. Where a harness misbehaves with a socket as stdio, the keeper relays between pipes
-  and the connections instead, still as the agent's user.
-- **R-SPT-5 (observed and claimed).** `planned` What Spotter observes itself: every byte on
-  the connections, every ACP message, and each connection's open and close. What a keeper
-  tells it: argv, cwd, environment, pid and exit status. The journal keeps them apart
-  (`agent.eof`, observed; `agent.exit`, claimed). The environment is used only to compute the
-  masking list (R-SPT-14) and never recorded.
-- **R-SPT-6 (the prompter).** `planned` `acp-spotter prompt <launch id>` sends one prompt on
-  the local socket, streams the agent's message text to its stdout, and exits when that prompt
-  is settled, mapping the outcome to an exit status (0 for `end_turn`). It is how a headless
-  caller, such as a leg script's agent command, drives the session. The session outlives it.
+  **The first prompt travels with the launch** (the owner, 2026-12-01): the server sends it after `session/new`
+  and streams that prompt's message text back on the control connection, which the foreground
+  `launch` writes to its stdout, exiting with R-SPT-6's status. After that, the session accepts no
+  `local` prompt (§5). So the only `local` input that can ever steer the session is the one the
+  launching process supplied, on its own connection.
+- **R-SPT-5 (observed and claimed).** `planned` What the server observes: every byte on the
+  connections, every ACP message, each connection's open and close, and each peer's uid and pid.
+  What the keeper tells it: argv, cwd, the agent's pid and exit status. The journal keeps them
+  apart (`agent.eof`, observed; `agent.exit`, claimed). The keeper sends only the environment
+  entries whose names R-SPT-14 marks secret, never the whole environment, and the server uses them
+  only for the masking list and never records them.
+- **R-SPT-6 (prompting a session from the command line).** `planned` The foreground `launch`
+  (R-SPT-4), and in later releases `acp-spotter prompt` for delegated sessions, exit with: the
+  plain tool's own exit code when `_meta.spotter.exit` is present (R-SPT-21); otherwise 0 for
+  `end_turn`, 3 for `refusal`, 4 for `max_tokens` or `max_turn_requests`, 130 for `cancelled`, and
+  1 for an error. `acp-spotter prompt` is **withdrawn from 0.1**: with one session and the first
+  prompt carried by the launch, nothing in 0.1 needs it.
+- **R-SPT-30 (the server's own `initialize`).** `planned` The server initializes the agent itself,
+  once, with `protocolVersion: 1` and `clientCapabilities` advertising nothing it does not route:
+  `fs` false, `terminal` false, no `elicitation`, no `subagents`. So the agent sends no update or
+  request those capabilities gate. If the agent requires authentication (`session/new` answered
+  `-32000`), the launch fails with a `note`: the embedding authenticates the agent before launch.
+  Toward clients, the server answers `initialize` itself with the agent's `agentCapabilities`,
+  `loadSession` set true (the server answers `session/load` itself, §5) and every capability it
+  does not route removed.
 
 ## 4. Clients and joins
 
-- **R-SPT-7 (three transports).** `partly` Spotter listens on:
+- **R-SPT-7 (three transports, and nothing else).** `partly` The server listens on exactly:
 
   | Transport | Who may connect | Author class |
   |---|---|---|
-  | The **operator socket**, a Unix socket at mode 0600, Spotter's user | a peer whose uid (`SO_PEERCRED`) is 0 or the configured operator uid | `operator` |
-  | **WebSocket** (`/acp`, acp-mux's, `built`) with a join (R-SPT-9) | anyone who holds a valid join | `person`, with the join's subject |
-  | The **local socket**, a Unix socket at mode 0660 shared with the agent's user's group | a peer whose uid is the configured agent uid | `local`, with the peer's pid |
+  | The **operator socket**: a Unix socket, group `spotter-ops`, mode 0660 | a peer whose uid (`SO_PEERCRED`) is 0 or a configured operator uid, never the agent uid | `operator` |
+  | **HTTP**: `GET /acp` (WebSocket) with a join (R-SPT-9), and `GET /healthz` | anyone who holds a valid join | `person`, with the join's subject |
+  | The **local socket**: a Unix socket, group `acp-ctl`, mode 0660 | a peer whose uid is the configured agent uid | `local`, with the peer's pid |
 
-  Today acp-mux has only the WebSocket, and it authenticates nobody.
-- **R-SPT-8 (the author is the transport's).** `planned` An input's author is the author class
-  and identity of the connection it arrived on, recorded by Spotter. An author an agent or a
-  client writes into `_meta`, and a `user_message_chunk` an agent emits outside Spotter's own
-  replay, are dropped. Prompts reach the agent without their author: who typed does not matter
-  to the model. Spotter echoes each prompt to the session's other clients as a
-  `user_message_chunk` whose `_meta.spotter.author` names the author.
-- **R-SPT-9 (a join).** `planned` A join is a compact JWS (EdDSA) with claims `sub` (the
-  person), `mux` (the mux id), `mode` (`view` or `steer`), `exp` (at most 15 minutes after
-  `iat`), `iat` and `jti`. Spotter verifies it with the public keys its configuration names,
-  checks `mux` is the connection's mux id and `exp` has not passed, and refuses a `jti` it has
-  seen. It never calls the issuer. A WebSocket client sends its join as the first frame,
-  `{"spotter/join": "<token>"}`, within 5 seconds of opening, before any ACP message; a join in
-  the URL is refused, so none lands in a server log. A connection without a valid join is closed
-  with no ACP answer. acp-mux's `peer_id` query becomes a display label, unique per mux id,
-  never an identity.
-- **R-SPT-10 (view and steer).** `planned` A `view` client receives every update, replay and
-  permission request resolution, and every request it sends is refused (`-32601`, logged as a
-  `note`). A `steer` client may also send `session/prompt`, `session/cancel`, mode changes and
-  permission answers. An embedding may mark a mux id `view-only` (Baton's autonomous legs):
-  then every person's input is refused whatever the join's mode, and the agent's permission
-  requests are answered by the configured default.
-- **R-SPT-11 (the bridge).** `planned` `acp-spotter connect <url> --token-command <cmd>` is a
-  stdio ACP agent for desktop clients: it runs the command to obtain a join, connects, sends
-  it, then relays stdio and the WebSocket. No token sits in the client's configuration.
+  In the launcher mode, `/debug/sessions` and `/acp/sessions` are off, the only mux id served is
+  the configured one, and a request naming another is closed before anything is allocated.
+  Today the WebSocket is the only transport and authenticates nobody (`built` as that).
+- **R-SPT-8 (the author is the transport's).** `planned` An input's author is the author class and
+  identity of the connection it arrived on. The server strips every `_meta.spotter` key, at every
+  depth, from everything clients and the agent send, and adds its own. Prompts reach the agent
+  without their author. Under ACP v1 the server echoes each prompt, when it is sent to the agent,
+  to the other clients as a `user_message_chunk` whose `_meta.spotter.author` names the author;
+  an agent's own `user_message_chunk` is forwarded unchanged. Every other input (cancel, mode and
+  configuration changes, permission answers) is announced to all clients as `_spotter/input`
+  with its author. Display labels are the server's, from the join's `sub` and the connection
+  number; a client's `peer_id`, `peer_name`, `role` and `clientId` are ignored.
+- **R-SPT-9 (a join).** `planned` A join is a compact JWS whose header has `alg` `EdDSA` (Ed25519)
+  and a `kid`; the key is chosen only from the configured public keys by `kid`; a header with
+  `jwk`, `jku`, `x5u`, `x5c` or `crit` is refused. Claims: `sub` (the person), `mux` (the mux id),
+  `aud` (the configuration's nonce, so a join is good for one run only), `mode`, `iat`, `exp` and
+  `jti`. The server refuses a join when:
+  - `exp` has passed, or `exp − iat` exceeds 15 minutes;
+  - `iat` is more than 60 seconds ahead of the server's clock, or earlier than 15 minutes before
+    the configuration's `issued_at`;
+  - `mux` or `aud` does not match;
+  - its `jti` has been seen in this run.
 
-## 5. Routing
+  While the server's clock reads earlier than the configuration's `issued_at`, it accepts no join.
+  A WebSocket client sends the join as its first frame, `{"_spotter/join": "<token>"}`, at most 8
+  KiB, within 5 seconds of opening; a join in the URL is refused. Nothing is sent to the
+  connection, and the roster does not change, until the join verifies. A refused or late join
+  closes the connection with code 4401. A connection is closed at its join's `exp` (code 4408);
+  the client reconnects with a fresh join. A closed connection's queued prompts are dropped.
+- **R-SPT-10 (view and steer).** `planned` Replaced by §5's table. A mux id marked `view-only` in
+  the configuration (Baton's autonomous legs) is view for every person whatever the join says,
+  and the agent's permission requests there are answered by the configured default,
+  synchronously, before any client sees them, and offered to no one.
+- **R-SPT-11 (the bridge).** `planned` `acp-spotter connect <url> --token-command <cmd>` is a stdio
+  ACP agent for desktop clients: it runs the command to obtain a join (never logged, never written
+  to disk, never in its own argv), connects, sends it, then relays. It enforces on its own side
+  what the server does: it removes `fs`, `terminal` and `elicitation` from the client's
+  `clientCapabilities` and answers any such request from the server `-32601` itself, so a
+  compromised server cannot use it to reach the person's machine.
 
-- **R-SPT-12 (acp-mux's routing).** `built` Request ids are rewritten per client; a response
-  goes only to the client that asked; notifications fan out to every client of the mux id;
-  `initialize` and `session/new` answers are cached; a joining client gets a replay; an agent
-  request is resolved by the first answer and the others see it resolved; `session/load`
-  rebinds the canonical session id; `session/attach` and `session/detach` (ACP RFD #533) work
-  proxy-locally; `fs/*` and `terminal/*` requests from the agent are refused, never passed to
-  a client. Spotter keeps these and the crate README states them exactly.
-- **R-SPT-13 (one prompt at a time, the rest queued).** `planned` Under ACP v1 one prompt is in
-  flight per session; a prompt sent during one waits, in arrival order, and its author's client
-  sees it queued. A client's `mcpServers` and `cwd` are ignored: they would run on the
-  person's machine or name a path that is not the agent's.
+## 5. Routing and the authority table
+
+- **R-SPT-12 (what reaches whom).** `partly` acp-mux's routing stays: request ids rewritten per
+  client, a response only to the client that asked, notifications fanned out, a replay for a
+  joining client (`built`). Amended:
+  - **From the agent, an allowlist.** A line from the agent is forwarded only if it is a strict
+    JSON-RPC 2.0 object (an `id`, when present, an integer or a string) of an allowed kind: a
+    `session/update` notification for the session, a `session/request_permission` request, a
+    response to a request the server sent, or a `_spotter/*`-free `_`-extension notification the
+    configuration allows. Anything else, a line that does not parse included, is never sent to a
+    client or replayed; it is journalled as a masked, cut `note`. An agent request not on the
+    list is answered `-32601` by the server.
+  - **Agent requests go to whom §5's table says**, and are resolved by the first eligible answer.
+    The others are told with `_spotter/request_resolved`. When the server forwards
+    `session/cancel`, it answers every pending `session/request_permission` of the session
+    `cancelled` itself, as ACP v1 requires of a client.
+  - **A permission request with no eligible client connected** waits `permission_wait_s` **(owner)**
+    (default 600), then gets the configured default answer (default: reject).
+  - **`session/new`, `session/load` and `session/resume` from a client are answered by the server**
+    from its own state and the journal, and never forwarded: one agent session is shared, and a
+    forwarded `session/load` would replay the whole history to everyone.
+  - acp-mux's proxy-local `session/attach` and `session/detach` (from the draft ACP proposal for
+    multi-client attach, PR #533, not standard ACP) are kept as aliases of `_spotter/attach` and
+    `_spotter/detach`; `after_message`, which acp-mux silently treated as `full`, is refused until
+    it works.
+  - `--unsafe-debug-client-tool-broadcast` is refused in the launcher mode (R-SPT-26).
+- **R-SPT-32 (the authority table).** `planned` What each author may send. Everything not listed is
+  refused with the code R-SPT-28 names (a request) or dropped with a `note` (a notification or a
+  response). `_`-extension methods other than `_spotter/*` are refused for every client.
+
+  | Message from a client | `person` `view` | `person` `steer` | `operator` | `local` |
+  |---|---|---|---|---|
+  | `initialize`, `session/new`, `session/load`, `session/resume` (answered by the server) | yes | yes | yes | no |
+  | `_spotter/attach`, `_spotter/detach`, `$/ping` | yes | yes | yes | no |
+  | `session/prompt` | no | yes | yes | no, except the launch's first prompt (R-SPT-4) |
+  | `session/cancel`, `$/cancel_request` (own requests only) | no | yes | yes | no |
+  | `session/set_mode`, `session/set_config_option` | no | only values the configuration lists | yes | no |
+  | a response to `session/request_permission` | no | yes, if offered to it and still pending | yes, if offered | no |
+  | `authenticate`, `logout`, `session/close`, `session/delete`, `providers/*`, other methods | no | no | no | no |
+  | `_spotter/expect_launch`, `_spotter/drain`, `_spotter/stop` (R-SPT-27) | no | no | yes | no |
+
+  Every request the server forwards is rebuilt from that method's allowlisted params; a client's
+  `_meta`, `mcpServers` and `cwd` are dropped. Agent requests are offered to: `person` `steer`
+  and `operator` clients (a `session/request_permission`); nobody on a `view-only` mux id
+  (R-SPT-10). A `view` client receives every update, echo, `_spotter/input` and resolution.
+- **R-SPT-13 (prompts, under ACP v1).** `planned` One prompt is sent to the agent at a time. A
+  prompt sent while another is in flight waits in arrival order; its author gets
+  `_spotter/queued` with its place. At most 8 prompts wait per author and 32 per session; past
+  that a prompt is refused. `session/cancel` cancels the prompt in flight only; a waiting prompt
+  is withdrawn by its author with `$/cancel_request` (answered `-32800`). An author's waiting
+  prompts are dropped when its connection closes, and all are dropped at `drain`. The echo
+  (R-SPT-8) goes out when a prompt is sent to the agent, not when it arrives. An agent that
+  advertises its own queueing still gets one prompt at a time in 0.1.
 
 ## 6. Masking
 
-- **R-SPT-14 (masking before anything leaves).** `planned` Every string Spotter sends to a
-  client, replays or journals is masked first, per session text stream, as one stream across
-  updates, holding back the longest literal's length less one byte so that a value split across
-  updates is still caught. The list: the literal values the configuration names (the
-  embedding's, at mode 0600), the values of variables in each launch's environment whose names
-  end `_KEY`, `_TOKEN`, `_SECRET`, `_PASSWORD` or `_PAT`, or that the configuration names; and
-  by pattern, the bearer prefixes and PEM private-key blocks the configuration names. A match
-  becomes `***`. Literals under 8 bytes are not masked. Input toward the agent is never
-  masked. This is BATON_SPEC R-BTN-144's list, so a Baton leg's output and its session are
-  masked alike.
-- **R-SPT-15 (masking's limit).** `planned` Masking catches accidents. It never stops an agent
-  that means to leak, which can encode a value first. No rule here claims more.
+- **R-SPT-14 (masking before anything leaves).** `planned`
+  - **The list** comes from the configuration (the embedding knows the environment it gave the
+    agent: BATON_SPEC R-BTN-144 classes 1 to 7, `PGPASSWORD` and `mask_env` included, and the
+    harness's credential file's values) plus the leg launch's environment entries whose names end
+    `_KEY`, `_TOKEN`, `_SECRET`, `_PASSWORD` or `_PAT`, or are `PGPASSWORD`, or are named in the
+    configuration. Nothing else adds to it. At most 1024 literals of at most 64 KiB each; a literal
+    under 8 bytes is refused at load, never skipped. Each literal's base64 and URL-encoded forms are
+    added. Patterns: the bearer prefixes the configuration names, each followed by at most 256 of
+    `[A-Za-z0-9_-]`, and PEM private-key blocks.
+  - **What is masked:** every string leaf and object key of every message the server sends to a
+    client, replays or journals, inputs included, except `jsonrpc`, `id`, `method` and the values
+    of id fields (`sessionId`, `toolCallId`, `messageId`, `optionId`). The agent receives input
+    unmasked. A match becomes `***`.
+  - **Streams:** the text of consecutive chunk updates of one kind in one session
+    (`agent_message_chunk`, `agent_thought_chunk`, `user_message_chunk`) is one stream; every other
+    string is masked whole. A stream holds back `max(longest literal − 1, 255 for a bearer
+    pattern, 16 KiB inside an open PEM block)` bytes. Held bytes are released, masked, as one more
+    chunk of the same kind, before the next message of that session that is not a chunk of that
+    stream, or after 250 ms; so order is never changed.
+  - **Every match writes a `note`** naming the list entry's index, never its value, so masking can
+    never hide something silently.
+- **R-SPT-15 (masking's limit).** `planned` Masking catches accidents. It does not stop an agent that
+  means to leak (it can encode a value first), and it does not catch a secret the list does not
+  hold. No rule here claims more.
 
 ## 7. The journal
 
-- **R-SPT-16 (one journal per mux id, recorded once).** `planned` Spotter writes one journal
-  per mux id, covering every session of it, delegated ones included, in one order. Each message
-  is recorded once, at Spotter's edge: fan-out copies and replays are not recorded again. It
-  supersedes acp-mux's replay store, and the replay a joining client gets is read from it.
-- **R-SPT-17 (the record).** `planned` One JSON object per line, at most 1 MiB, string leaves
-  cut past that and marked `"cut": <bytes>`:
+- **R-SPT-16 (one journal, recorded once, the replay's source).** `planned` The server writes one
+  journal for its session. Each message is recorded once, at the server's edge: fan-out copies
+  and replays are not recorded again. A joining client's replay is read from it: the session's
+  `acp.out` notifications, the echoes and `_spotter/input`s, and the agent requests still pending
+  that the client may answer. It replaces acp-mux's replay store and in-memory replay buffer.
+- **R-SPT-17 (the record).** `planned` One JSON object per line, at most 1 MiB:
   `{"v":1,"seq":n,"t":<RFC 3339>,"s":<session id or "-">,"k":<kind>,"by":<author or null>,"m":<message>,"h":<hex>}`.
-  `seq` counts from 1 with no gaps. `t` orders records for a reader and binds nothing. Kinds:
-  `spotter.start` (versions, the configuration's digest, the nonce), `spotter.end`, `launch`,
-  `agent.stderr`, `agent.eof`, `agent.exit`, `acp.in`, `acp.out`, `conn.open`, `conn.close`,
-  `perm.resolved`, `queue`, `note`. `by` is
-  `{"class": "operator"|"person"|"local", "sub": …, "conn": n}` on every input.
-- **R-SPT-18 (the chain).** `planned` `h = sha256(h_prev ‖ the line without "h")`, and
-  `h_0 = sha256("acp-spotter/1" ‖ mux id ‖ nonce)`, the nonce the embedding's, from the
-  configuration. The chain is no signature: it lets a follower refuse a history that does not
-  continue the one it holds, and a reader check a stored segment record by record.
-- **R-SPT-19 (segments).** `planned` Records append to `<journal dir>/<NNNNNN>.jsonl`, fsynced
-  whenever a record settles a prompt or resolves a permission request. A segment rolls at 16
-  MiB. The journal's total is capped (default 512 MiB); past it, `acp.out` records keep their
-  kind and ids and lose their content, and one `note` says so.
-- **R-SPT-20 (the follower).** `planned` `acp-spotter follow --from <seq> --expect <h>` writes
-  records from `seq` on to its stdout, then follows new ones, and exits 0 after `spotter.end`.
-  It exits non-zero, writing nothing, if the record before `seq` does not hash to `<h>`. It
-  needs only read access to the journal directory. How its stdout reaches a host is the
-  embedding's (§11).
+  `seq` counts from 1 with no gaps; `t` orders records for a reader and binds nothing. `acp.in` is
+  a message toward the agent and `acp.out` one from it. Kinds: `spotter.start` (versions, the
+  configuration's digest, the nonce, the uids, whether the boundary holds), `spotter.end`,
+  `launch`, `agent.stderr`, `agent.eof`, `agent.exit`, `acp.in`, `acp.out`, `conn.open`,
+  `conn.close`, `perm.resolved`, `queue`, `note`. `by` is `{"class": "operator"|"person"|"local",
+  "sub": …, "conn": n, "pid": n}` on every input (`pid` for `local` only). A string leaf over 64 KiB
+  is cut to its first and last 32 KiB with `{"cut": {"len": <bytes>, "sha256": <hex>}}` beside
+  it. Inputs, permission requests, and a tool call's `title` and `rawInput` are cut last, only to
+  keep the record under 1 MiB.
+- **R-SPT-18 (the chain).** `planned` The server writes each record as the bytes `P` of the object
+  without `h`, then `,"h":"<hex>"}` and a newline. `h = sha256(h_prev ‖ P)`, `h_prev` the previous
+  record's 32-byte digest. `h_0 = sha256("acp-spotter/1" ‖ u32be(len(mux)) ‖ mux ‖
+  u32be(len(nonce)) ‖ nonce)`. The nonce is 32 random bytes from the embedding, hex in the
+  configuration, new for every run; the server refuses a journal directory that already holds a
+  segment. The chain is no signature: it lets a reader refuse a history that does not continue
+  the one it holds, and check stored segments.
+- **R-SPT-19 (segments, budgets, failure).** `planned` Records append to
+  `<journal dir>/<NNNNNN>.jsonl`, fsynced whenever a record settles a prompt, resolves a
+  permission request, or is an input. A segment rolls at 16 MiB; a segment once rolled is never
+  written again. The journal holds a write lock on its directory while the server runs. The
+  journal's total is capped (default 512 MiB), and `agent.stderr` has its own budget (default
+  16 MiB). **When the cap is reached or a write fails, the server fails closed** (the owner, 2026-12-01): it stops
+  forwarding in both directions, writes a `note` if it can, and drains (R-SPT-23). A session that
+  cannot be recorded does not go on unrecorded.
+- **R-SPT-20 (the follower).** `planned` `acp-spotter follow --from <seq> --expect <h>` runs as a
+  user in group `spotter-read` (the journal directory is mode 0750, group `spotter-read`), never
+  root and never the agent's user. It writes records from `seq` on to its stdout, verifies every
+  record's chain as it goes, and exits 0 after `spotter.end`. It exits non-zero, having written
+  nothing more, when a record does not chain, or when the server's lock is released without
+  `spotter.end`. The host does not trust it: the embedding recomputes the chain for every record
+  it receives (§11).
 
 ## 8. Plain command-line tools
 
 - **R-SPT-21 (the plain adapter, one-shot).** `planned` `acp-spotter launch --plain -- <argv>`
-  presents a program that does not speak ACP as an ACP session. Spotter runs no `initialize`
-  toward it and makes the session's updates from its bytes. The whole process is one prompt:
-  the prompt's text, if any, goes to its stdin, which then closes. Stdout and stderr stream as
-  `agent_message_chunk` with `_meta.spotter.stream` set to `stdout` or `stderr`, and its end
-  settles the prompt with `end_turn` and `_meta.spotter.exit`. `session/cancel` closes stdin and
-  asks the keeper for `SIGINT`, then `SIGTERM` after 5 seconds.
-- **R-SPT-22 (terminal-sensitive tools).** `planned` With `--pty`, the keeper gives the program
-  a pseudo-terminal and relays its master side over the `stdio` connection, as the program's
-  user.
-- Line-interactive tools (a prompt per line, confirmations as permission requests) and
-  full-screen programs are out of scope for now.
+  presents a program that does not speak ACP as an ACP session. The server answers `initialize` and
+  `session/new` for it itself (the only place it makes up a session; the session id is
+  `plain-<launch id>`). The keeper starts the program only when the first prompt arrives (the
+  launch's own, R-SPT-4); the prompt's text goes to its stdin, which then closes. Stdout and stderr
+  stream as `agent_message_chunk` with `_meta.spotter.stream` `stdout` or `stderr`; bytes that are
+  not UTF-8 are replaced, with a `note`. Its exit settles the prompt with `end_turn` and
+  `_meta.spotter.exit`. A second prompt is refused. `session/cancel` closes stdin and has the
+  keeper send `SIGINT`, then `SIGTERM` after 5 seconds.
+- **R-SPT-22 (terminal-sensitive tools).** `planned` With `--pty`, the keeper gives the program a
+  pseudo-terminal and relays its master side over the `stdio` connection, as the program's user;
+  stdout and stderr arrive merged as `stdout`, and the `stderr` connection carries nothing.
+- Line-interactive tools and full-screen programs are out of scope for 0.1.
 
 ## 9. Lifecycle
 
-- **R-SPT-23 (drain).** `planned` `drain` on the operator socket refuses new input, cancels every
-  prompt in flight, closes each agent's stdin, asks each keeper to stop its agent, and writes
-  `spotter.end`, within a bound the operator passes (default 5 seconds). Spotter then exits.
-  Ending what is still running after that is the embedding's: Spotter cannot signal it
-  (R-SPT-1).
-- **R-SPT-24 (no client holds the session).** `partly` A client leaving never stops the
-  session. In the launcher mode the session ends only at `drain` or the agent's exit. Today
-  acp-mux ends the agent a TTL after its last client leaves; that idle TTL is to apply to the
-  spawn mode alone.
+- **R-SPT-23 (drain).** `planned` `acp-spotter drain [--within <s>]`, a client of the operator
+  socket, sends `_spotter/drain`: the server refuses new input, answers pending permission requests
+  `cancelled`, cancels the prompt in flight, drops waiting prompts, closes the agent's stdin, asks
+  the keeper to stop the agent, writes `spotter.end` within the bound (default 5 seconds), releases
+  its lock and exits. Ending what is still running after that is the embedding's (§11).
+- **R-SPT-24 (a session lives with its server).** `partly` A client leaving never stops the session;
+  in the launcher mode, the session ends at `drain`, at the agent's exit, or when the server exits.
+  The server is never restarted into a session: the agent's stdio closes with it, and a new server
+  refuses the old journal directory (R-SPT-18), so a restart is a new session with a new nonce.
+  Today acp-mux ends the agent a TTL after its last client leaves; that TTL applies to the spawn
+  mode alone.
 
-## 10. ACP versions
+## 10. ACP versions and scope
 
-- **R-SPT-25 (v1 now, v2 behind a flag).** `partly` Spotter speaks ACP v1 (`built`, as acp-mux).
-  ACP v2 (draft since 2026-07-20) is negotiated only behind a configuration flag until it
-  stabilises, with v1 beside it, as the v2 announcement asks. Under v2 the prompt returns a
-  message id rather than settling the turn, so R-SPT-13's queue gives way to the agent's own
-  readiness, and delegated sessions are announced as v2 child sessions (`subagent_update`)
-  rather than by Spotter's naming.
+- **R-SPT-25 (v1 in 0.1).** `partly` Spotter 0.1 speaks ACP v1 on both sides (`built` for routing,
+  as acp-mux). ACP v2 (in Preview since 2026-11-20) comes in a later release, and only for a
+  session whose agent and every client negotiate v2: the server never translates between
+  versions. Under v2, R-SPT-13's queue gives way to v2's own prompt lifecycle, in which an agent
+  inserts or holds every prompt and returns its `messageId`, and the echo of R-SPT-8 gives way to
+  the agent's own user message, matched to its author by `messageId`.
+- **R-SPT-31 (one session; children later).** `planned` (the owner, 2026-12-01) A server serves its configured mux
+  id and one launch. Delegated sessions (children) are left out of 0.1: ACP v1's subagent sessions,
+  stable since 2026-11-20 and opted into with `clientCapabilities.subagents`, are where they will
+  be specified, and ACP says a client may not prompt or load a child, which differs from the Baton
+  proposal's "a person may watch or steer a child". The server does not advertise `subagents`
+  (R-SPT-30), so an agent exposes no child.
 
-## 11. Embeddings
+## 11. Configuration, wire protocol, errors and bounds
+
+- **R-SPT-26 (the configuration).** `planned` One TOML file, named by `--config`, owned by root or
+  `spotter` and not writable by anyone else. It holds: `mode = "launcher"`, the mux id, the nonce,
+  `issued_at`, the join public keys by `kid`, the operator uids, the agent uid, `boundary`, the
+  runtime and journal directories, `view-only`, the masking list and patterns, the steerable modes
+  and configuration options, `permission_wait_s` and the default answer, the caps, and the allowed
+  `_`-extension notifications. The server refuses to start, before listening, when: the file's
+  ownership or mode is wrong; the agent uid is 0, or equals an operator uid or `spotter`'s; spawn
+  mode, `/acp/sessions` or the debug broadcast flag is enabled beside the launcher mode; a mask
+  literal is under 8 bytes; a directory fails R-SPT-2; or the nonce is not 32 bytes.
+- **R-SPT-27 (Spotter's own messages).** `planned` On the operator and local sockets, every
+  connection speaks newline-delimited JSON-RPC 2.0. Spotter's own methods are `_spotter/*` (ACP
+  reserves every name without `_`): `launch`, `hello`, `expect_launch` (opens the launch window
+  for one launch, until it is used or the operator closes it), `drain`, `stop`, `exit` (the keeper's
+  report), `queued`, `input`, `request_resolved`, `attach`, `detach`, `join`. A connection's first
+  message decides what it is: `_spotter/hello` binds it as an agent stream; anything else makes it
+  a client or control connection. Each method's params are listed in `docs/protocol.md`, which
+  SPT-3 writes with the code.
+- **R-SPT-28 (errors and close codes).** `planned` Spotter's JSON-RPC errors use codes outside ACP's
+  (`-32000` is ACP's "authentication required"; `-32002` its unknown session):
+  `-33001` not permitted (§5), `-33002` busy or queue full, `-33003` invalid launch or hello,
+  `-33004` not in scope for 0.1; `-32601` for a method not routed; `-32800` for a withdrawn queued
+  prompt. WebSocket close codes: 4401 join refused or late, 4408 join expired, 4413 frame too
+  large, 4429 too many connections, 4503 server draining.
+- **R-SPT-29 (bounds).** `planned` Every queue and read is bounded: per client, at most 1024 frames
+  or 16 MiB waiting to be sent, past which the client is closed (4429); a client frame at most
+  1 MiB (4413); an agent line at most 8 MiB, past which the line is discarded up to its newline,
+  with a `note`; at most 32 person connections, 16 local and 4 operator, with one operator slot
+  kept free; and R-SPT-13's prompt queues. The embedding gives the server a memory limit (§11).
+
+### Embeddings
 
 What an embedding supplies, and what Spotter assumes of it:
 
-- **The configuration**, at mode 0600 for Spotter's user: the mux id, the nonce, the join
-  public keys, the uids of the operator and the agent, the masking list, `view-only`, the
-  delegation bounds and the caps.
-- **The users** of R-SPT-2, where it wants the boundary.
-- **The follower's path to the host.** In Fieldhouse, the executor runs `acp-spotter follow` as
-  root through E2B's process interface and writes what it reads into the leg archive
-  (FIELDHOUSE_SPEC R-FH-82), masking again on the host. Nothing in the sandbox connects out.
-- **The join issuer.** In Baton, `leg.join` (BATON_SPEC R-BTN-113, proposed) mints a join for a
-  person who may open the leg's session.
-- **The stop.** Ending every process the session's agents left behind, after `drain`. In
-  Fieldhouse, the executor kills every process of the agent's user as root.
+- **The users and directories** of R-SPT-2, created by root before any code of the agent's user
+  runs, with the groups `spotter-ops`, `acp-ctl` and `spotter-read`.
+- **A clean start.** The server starts before any code of the agent's user runs and holds its
+  port and sockets until the session ends. Before the launch window opens, the embedding ends
+  every process of the agent's user left by setup (in Fieldhouse, by `npm ci`), so no such
+  process waits to squat the launch or the local socket.
+- **The configuration** (R-SPT-26), and a new nonce per run.
+- **The follower's path to the host.** In Fieldhouse, the executor runs `acp-spotter follow` as the
+  reader user through E2B's process interface, by its absolute path in the root-owned template,
+  recomputes the chain for every record, masks again, and writes what it reads into the leg
+  archive (FIELDHOUSE_SPEC R-FH-82). Nothing in the sandbox connects out.
+- **The join issuer.** In Baton, `leg.join` (BATON_SPEC R-BTN-113, proposed) mints a join whose
+  `mux` and `aud` the run's configuration names.
+- **The people's path**, over TLS, with the server's identity checked by whoever forwards it (in
+  Fieldhouse, the host's leg page).
+- **The stop.** After `drain`, ending every process of the agent's user (in Fieldhouse, as root).
+- **Limits:** a memory limit for the server, its journal on a filesystem or quota of its own, and a
+  synchronised clock.
 
 ## 12. Security properties, and what they do not cover
 
-Holding, with an uncompromised Spotter:
+Holding, with an uncompromised server and an embedding that does §11:
 
-- An input's author is its transport's: no client or agent can make an input appear to come
-  from someone else (R-SPT-8).
-- A `view` join and a `view-only` mux id send nothing to the agent (R-SPT-10).
-- What a follower has read cannot be replaced: a resumed history that does not continue it is
-  refused (R-SPT-18).
-- No secret on the masking list reaches a client, replay or journal unencoded (R-SPT-14).
+- **A person's inputs are their own.** An input recorded as a person's arrived on a connection
+  that presented that person's join, valid for this run only (R-SPT-8, R-SPT-9).
+- **A `view` client and every person on a `view-only` mux id send nothing to the agent**: their
+  requests are refused, their notifications and responses dropped (§5). The operator and the
+  launch's first prompt still reach the agent on a `view-only` mux id.
+- **No agent request reaches a client unless §5 lists it**, and nothing the agent writes outside
+  JSON-RPC reaches a client at all (R-SPT-12).
+- **What the host has verified cannot be replaced**: the host recomputes the chain (§11).
+- **No literal on the masking list, nor its base64 or URL-encoded form, reaches a client, replay
+  or journal in that form** (R-SPT-14), within R-SPT-15's limit.
+- **A session that cannot be recorded stops** (R-SPT-19).
 
-What a compromise of the agent's user can do: anything the agent can, and write any output as
-the agent. It cannot write the journal, connect to the operator socket, or signal or ptrace
-Spotter (R-SPT-2), so to do more it must first escalate to Spotter's user or root, which inside
-a VM guest means a kernel exploit.
+What the agent's user can do, honest or not: anything the agent can, including write any output as
+the agent, and run any program as that user. It cannot prompt the session after the first prompt,
+answer a permission request, write the journal, connect to the operator socket, or signal or
+ptrace the server. What it **can** still do through Spotter: open local connections up to the
+bound and be refused; make the agent say anything (masking is no defence against encoding); add
+nothing to the masking list after the launch. It cannot squat the launch if the embedding gives a
+clean start (§11); without that, a process left by setup can take the launch.
 
-What a compromise of Spotter's user can do: rewrite the journal's unshipped tail, lift view
-only on the joins it serves, and record inputs in the name of anyone who has joined. A follower
-still holds what it read. An embedding that forwards people's connections through a host it
-controls can witness each person's frames there and check the journal against them (an open
-question, below).
+What a `steer` person can do: anything the agent can be prompted to do, with the runner's grant
+and model account; a join for `steer` is full authority over the session. What a `view` person
+can do: read everything the session shows, masked.
+
+What a compromise of the server's user can do: everything not yet shipped (rewrite the unread
+tail, invent inputs in the name of anyone who has joined), lift view only on the joins it serves,
+drive the agent with nobody joined, attack people's clients (the bridge limits it, R-SPT-11), feed
+the follower bad records (the host's chain check catches a rewrite of what it holds, not
+inventions in the tail), ignore `drain`, and read the leg launch's secret-named environment
+entries. A host that witnesses people's frames where it forwards them can detect invented
+person inputs (§14).
+
+Not covered: a guest-kernel exploit; E2B's own in-VM agent (`envd`), which runs as root and whose
+authentication from inside the VM is unverified here; and anything the agent does with its own
+credentials, which is the sandbox's to bound.
 
 ## 13. Decisions and rejected alternatives
 
-- **Fork acp-mux, not build from scratch** (2026-12-01). Its routing, id translation, replay,
-  attach/detach and fail-closed client-tool blocking are what Spotter needs. Rejected: building
-  in Go to the same design (more code for the same base); acp-multiplex (no licence).
-- **Drop Rooms** (2026-12-01). Its `rooms/*` frames are an extension clients must speak, and
-  ACP v2 moves queueing and steering into the protocol.
-- **Attach to agents a launcher started; never be their parent** (2026-12-01). Rejected: Spotter
-  as a root parent that spawns agents as another user. It would know argv and exit status for
-  certain, but runs a privileged daemon over untrusted output, has to be handed the caller's
-  environment, and takes agents out of their caller's process tree. Choosing what runs bounds
-  nothing an agent's own shell cannot already start.
-- **The host pulls the journal; nothing pushes** (2026-12-01). A follower the host starts needs
-  no listening port, no network path out of a sandbox and no credential inside it.
+- **Fork acp-mux, not build from scratch** (2026-12-01). Rejected: Go to the same design;
+  acp-multiplex (no licence).
+- **Drop Rooms** (2026-12-01). Its `rooms/*` frames are an extension clients must speak.
+- **Attach to agents a launcher started; never be their parent** (2026-12-01). Rejected: a root
+  parent that spawns agents as another user (a privileged daemon over untrusted output, the
+  caller's environment handed across, agents outside their caller's process tree).
+- **The host pulls the journal; nothing pushes** (2026-12-01).
+- **After review (SPT-2, 2026-12-01):**
+  - The agent's output is an allowlist, and an unparseable line is never forwarded (R-SPT-12).
+  - Authority is a table by author and mode, deny by default (R-SPT-32).
+  - The server answers `session/new`, `load` and `resume` itself (R-SPT-12).
+  - The masking list is the embedding's, plus the leg launch's; children add nothing (R-SPT-14).
+  - The replay is the journal, cuts included, so memory stays bounded (R-SPT-16).
+  - The follower is neither root nor trusted; the host checks the chain (R-SPT-20).
+  - No version translation between ACP v1 and v2 (R-SPT-25).
+- **The owner's decisions on the review (2026-12-01):**
+  - **The first prompt rides the launch**, and no other `local` prompt is accepted (R-SPT-4).
+    Rejected: the executor sending it as the operator, which would move prompt construction out of
+    the courses' leg scripts.
+  - **Delegation leaves 0.1** (R-SPT-31), to be designed on ACP v1's subagent sessions (SPT-15).
+  - **Fail closed** when the journal cannot record (R-SPT-19). Rejected: running on unrecorded,
+    which lets an agent hide what it does after flooding the journal.
+  - **Upstream is told privately first** about the agent-output weakness Spotter inherited; Spotter's
+    public text stays general until acp-mux's author has had time to respond.
 
-## 14. Open questions
+## 14. Open questions, and where they now live
 
-1. **Who sends a leg's first prompt** in Baton's embedding: the leg script through the prompter
-   (`local`), as built today, or the executor (`operator`), as the Baton proposal has it.
-2. **Native transcripts.** Whether the journal also carries the harness's own transcript files
-   live, or the embedding keeps exporting them at the end.
-3. **The host witness**: comparing each person's frames, recorded where a host forwards them,
-   with the journal's attributed inputs, so a compromised Spotter cannot invent an input in a
-   person's name. Request ids are rewritten, so the comparison is on method and params.
-4. **Caps**: 1 MiB a record, 16 MiB a segment, 512 MiB a journal. An embedding's own cap per
-   run.
-5. **Which deterministic tools** matter first, and so whether line-interactive mode is needed
-   early.
-6. **Delegation** (baton proposal part 6) under v1, before v2's child sessions: Spotter's own
-   `<id>.c<k>` naming, or v1 delegation deferred to v2.
-7. **Upstream.** Which generic pieces to offer back to acp-mux: per-client authentication and
-   the attach-to-a-launched-agent transport are on its own roadmap.
+The owner answered the review's design questions on 2026-12-01 (§13). What remains has a default in
+force and a ticket that owns it:
 
-## Facts to check
+1. **A permission request with nobody eligible** waits `permission_wait_s` (default 600), then gets
+   the configured default (default reject), the Baton proposal's decision left 5 (R-SPT-12). Owned
+   by SPT-13, whose defaults the owner may change in review.
+2. **Native transcripts** stay the embedding's to export at the end; the journal does not carry
+   them. An embedding question, Fieldhouse's (R-FH-82).
+3. **The host witness** (comparing people's frames where a host forwards them with the journal's
+   person inputs) is the embedding's, not Spotter's.
+4. **Which deterministic tools** matter first, and so whether line-interactive mode is needed
+   early. Owned by SPT-8.
 
-- The ACP v1 and v2 message names and fields Spotter relies on, against the schema versions it
-  pins.
-- Each harness and adapter working with sockets, not pipes, as stdin and stdout; and the
-  non-blocking flag shared between duplicated descriptors.
-- `SO_PEERCRED` through tokio's `UnixStream::peer_cred()` on the targets Spotter releases for.
+## Facts checked (2026-12-01)
+
+- A connected Unix socket works as a child's stdin and stdout for Python, Node, `sh` and Claude
+  Code's ACP adapter (`@agentclientprotocol/claude-agent-acp` 0.113.0 answered `initialize` over
+  it). The child's descriptor is blocking (`O_NONBLOCK` clear). The adapter advertises
+  `_meta.claudeCode.promptQueueing`.
+- tokio's `UnixStream::peer_cred()` reports the peer's uid and pid across users (root and
+  `nobody`, Linux).
+- ACP v2 entered Preview on 2026-11-20; subagent sessions were stabilised in ACP v1 the same day.
+
+Still to check: the exact ACP v1 schema version pinned; which desktop clients advertise `terminal`
+or `fs`; whether E2B's `envd` authenticates requests made from inside the VM.
