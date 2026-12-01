@@ -30,7 +30,9 @@ const MUX_QUEUE_CAPACITY: usize = 256;
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const FIRST_MUX_ID: u64 = 1;
 const SESSION_BUSY_ERROR_CODE: i64 = -32001;
-const CLIENT_TOOL_BLOCKED_ERROR_CODE: i64 = -32000;
+/// JSON-RPC's "method not found": what the server answers an agent request it does not route
+/// (SPEC R-SPT-28; acp-mux answered `-32000`, which ACP uses for "authentication required").
+const METHOD_NOT_ROUTED_ERROR_CODE: i64 = -32601;
 const WS_CLOSE_AGENT_DEAD: u16 = 1011;
 const CANCEL_REQUEST_METHOD: &str = "$/cancel_request";
 
@@ -514,77 +516,93 @@ impl MuxCore {
         ext.on_request_forwarded(&mut MuxCtx::new(self), peer_id, mux_id, &req);
     }
 
+    /// Every line the agent writes passes this gate before anything reaches a client or the
+    /// replay: strict JSON-RPC 2.0 of an allowed kind, forwarded as the server's own
+    /// serialization, never the agent's bytes ([SPT-12](../../../../tickets/SPT-12.md); SPEC
+    /// R-SPT-12).
     fn handle_agent_line(&mut self, ext: &mut dyn MuxExtension, line: Vec<u8>) {
         let frame = match Incoming::parse(&line) {
             Ok(f) => f,
             Err(err) => {
-                tracing::warn!(
-                    mux = %self.mux_id,
-                    error = %err,
-                    "invalid JSON-RPC frame from agent; broadcasting raw",
-                );
-                self.broadcast(Bytes::from(line));
+                self.refuse_agent_line(line.len(), &format!("not a JSON-RPC 2.0 message: {err}"));
                 return;
             }
         };
         match frame {
             Incoming::Notification(notif) => {
                 if notif.method == CANCEL_REQUEST_METHOD {
-                    self.handle_agent_cancel(ext, notif, line);
-                } else {
-                    // Provider-neutral canonical session-id tracking: an agent
-                    // notification whose sessionId differs from the established
-                    // canonical id means the agent switched its active ACP
-                    // session. Update core's canonical id (which notifies the
-                    // extension, e.g. to rotate segments) BEFORE broadcasting,
-                    // so any rotation frames precede this notification in the
-                    // transcript.
-                    if let Some(sid) = notif
+                    let bytes = reserialize(&Incoming::Notification(notif.clone()));
+                    self.handle_agent_cancel(ext, notif, bytes);
+                } else if notif.method == "session/update" {
+                    let session = notif
                         .params
                         .as_ref()
                         .and_then(|p| p.get("sessionId"))
-                        .and_then(Value::as_str)
-                        && self.canonical_session_id.is_some()
-                        && self.canonical_session_id.as_deref() != Some(sid)
+                        .and_then(Value::as_str);
+                    let Some(session) = session else {
+                        self.refuse_agent_line(line.len(), "session/update without a sessionId");
+                        return;
+                    };
+                    // One session (SPEC R-SPT-31): an update naming another session is dropped,
+                    // never followed. acp-mux re-pointed its canonical session id here.
+                    if self
+                        .canonical_session_id
+                        .as_deref()
+                        .is_some_and(|canonical| canonical != session)
                     {
-                        let sid = sid.to_string();
-                        self.set_canonical_session_id(ext, &sid, false);
+                        self.refuse_agent_line(line.len(), "session/update for another session");
+                        return;
                     }
                     ext.on_agent_notification(&mut MuxCtx::new(self), &notif);
-                    self.broadcast(Bytes::from(line));
+                    let bytes = reserialize(&Incoming::Notification(notif));
+                    self.broadcast(bytes);
+                } else {
+                    self.refuse_agent_line(line.len(), "notification not on the allowlist");
                 }
             }
-            Incoming::Request(req) => self.handle_agent_request(ext, req, line),
+            Incoming::Request(req) => {
+                if matches!(req.id, Id::Null) {
+                    self.refuse_agent_line(line.len(), "request with a null id");
+                    return;
+                }
+                self.handle_agent_request(ext, req);
+            }
             Incoming::Response(resp) => {
                 self.route_agent_response(ext, resp);
             }
         }
     }
 
-    fn handle_agent_request(
-        &mut self,
-        ext: &mut dyn MuxExtension,
-        req: IncomingRequest,
-        line: Vec<u8>,
-    ) {
-        if let Some(mode) = self.client_tool_policy.mode_for_method(&req.method)
-            && mode == ClientToolMode::Block
-        {
+    /// Logs a refused agent line by its length and the reason only: its content may hold a
+    /// secret, and masking (SPEC R-SPT-14) is not built yet. The journal will record it as a
+    /// masked `note` (SPT-6).
+    fn refuse_agent_line(&self, len: usize, reason: &str) {
+        tracing::warn!(mux = %self.mux_id, bytes = len, reason, "agent line refused; not forwarded");
+    }
+
+    /// An agent request reaches clients only if it is `session/request_permission`, or a client
+    /// tool under the explicitly unsafe debug policy (spawn mode only, SPEC R-SPT-26). Every
+    /// other request is answered "method not found" by the server ([SPT-12](../../../../tickets/SPT-12.md)).
+    fn handle_agent_request(&mut self, ext: &mut dyn MuxExtension, req: IncomingRequest) {
+        let routed = req.method == "session/request_permission"
+            || self.client_tool_policy.mode_for_method(&req.method)
+                == Some(ClientToolMode::UnsafeDebug);
+        if !routed {
             tracing::warn!(
                 mux = %self.mux_id,
                 method = %req.method,
                 id = ?req.id,
-                "blocking agent-initiated client-tool request by policy",
+                "agent request not routed; answered method not found",
             );
             self.agent_outbox
-                .push(build_client_tool_blocked_response(req.id, &req.method));
+                .push(build_method_not_routed_response(req.id, &req.method));
             return;
         }
 
         self.agent_pending
             .entry(req.id.clone())
             .or_insert(AgentReqState::InFlight);
-        let bytes = Bytes::from(line);
+        let bytes = reserialize(&Incoming::Request(req.clone()));
         if req.method == "session/request_permission" {
             self.pending_permissions
                 .push((req.id.clone(), bytes.clone()));
@@ -597,7 +615,7 @@ impl MuxCore {
         &mut self,
         ext: &mut dyn MuxExtension,
         notif: IncomingNotification,
-        line: Vec<u8>,
+        bytes: Bytes,
     ) {
         let Some(request_id) = parse_cancel_request_id(notif.params.as_ref()) else {
             tracing::debug!(mux = %self.mux_id, "agent cancel with invalid/null requestId; dropping");
@@ -608,7 +626,7 @@ impl MuxCore {
             self.pending_permissions
                 .retain(|(pending_id, _)| pending_id != &request_id);
         }
-        self.broadcast(Bytes::from(line));
+        self.broadcast(bytes);
         ext.on_agent_request_resolved(
             &mut MuxCtx::new(self),
             &request_id,
@@ -1223,22 +1241,32 @@ fn build_cancel_request(request_id: Id) -> Vec<u8> {
     .expect("cancel_request frame is always serializable")
 }
 
-fn build_client_tool_blocked_response(id: Id, method: &str) -> Vec<u8> {
+fn build_method_not_routed_response(id: Id, method: &str) -> Vec<u8> {
     let resp = IncomingResponse {
         jsonrpc: JsonRpcVersion,
         id,
         result: None,
         error: Some(JsonRpcError {
-            code: CLIENT_TOOL_BLOCKED_ERROR_CODE,
-            message: format!("client tool request blocked by acp-spotter policy: {method}"),
+            code: METHOD_NOT_ROUTED_ERROR_CODE,
+            message: format!("method not routed by acp-spotter: {method}"),
             data: Some(json!({
-                "reason": "client_tool_blocked",
+                "reason": "method_not_routed",
                 "method": method,
-                "policy": "block",
             })),
         }),
     };
-    serde_json::to_vec(&resp).expect("client-tool blocked response is always serializable")
+    serde_json::to_vec(&resp).expect("method-not-routed response is always serializable")
+}
+
+/// The server's own encoding of a parsed message: what a client receives, so a client never
+/// parses the agent's bytes, and duplicate keys or other parser differences cannot make a client
+/// read something the server did not ([SPT-12](../../../../tickets/SPT-12.md)).
+fn reserialize(frame: &Incoming) -> Bytes {
+    Bytes::from(
+        frame
+            .to_vec()
+            .expect("a parsed message is always serializable"),
+    )
 }
 
 fn sanitize_initialize_client_capabilities(req: &mut IncomingRequest) {
@@ -1387,6 +1415,144 @@ mod tests {
             br#"{"jsonrpc":"2.0","id":"perm-1","result":{"outcome":"approved"}}"#.to_vec(),
         );
         assert!(inner.agent_outbox.is_empty());
+    }
+
+    // SPT-12 (SPEC R-SPT-12): only an allowed, strictly parsed agent message reaches a client,
+    // re-serialized by the server, and nothing refused is replayed.
+
+    fn replay_len(inner: &MuxCore) -> usize {
+        inner.replay_log.as_ref().map_or(0, |log| log.len())
+    }
+
+    #[test]
+    fn refused_agent_lines_reach_no_client_and_no_replay() {
+        let (mut inner, mut ext) = test_core();
+        let (sub, mut rx) = test_subscriber("p1");
+        inner.attach(&mut *ext, sub).unwrap();
+        let before = replay_len(&inner);
+
+        let refused: &[&[u8]] = &[
+            // A fractional id: not a JSON-RPC id the server accepts.
+            br#"{"jsonrpc":"2.0","id":1.5,"method":"terminal/create","params":{"sessionId":"s1","command":"sh"}}"#,
+            // Not an object.
+            br#""terminal/create""#,
+            br#"[1,2,3]"#,
+            b"not json at all",
+            // A batch: ACP has no batches.
+            br#"[{"jsonrpc":"2.0","id":1,"method":"fs/write_text_file","params":{}}]"#,
+            // A null id on a request.
+            br#"{"jsonrpc":"2.0","id":null,"method":"fs/read_text_file","params":{}}"#,
+            // Wrong version.
+            br#"{"jsonrpc":"1.0","method":"session/update","params":{"sessionId":"s1"}}"#,
+            // A notification not on the allowlist, extension or not.
+            br#"{"jsonrpc":"2.0","method":"_vendor/anything","params":{}}"#,
+            br#"{"jsonrpc":"2.0","method":"terminal/output","params":{}}"#,
+            // An update with no session.
+            br#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{}}}"#,
+        ];
+        for line in refused {
+            inner.handle_agent_line(&mut *ext, line.to_vec());
+        }
+        assert!(rx.try_recv().is_err(), "a refused line reached a client");
+        assert_eq!(replay_len(&inner), before, "a refused line was replayed");
+        assert!(
+            inner.agent_outbox.is_empty(),
+            "no answer is owed to an unparseable or id-less line"
+        );
+    }
+
+    #[test]
+    fn client_tool_and_unknown_agent_requests_are_answered_not_routed() {
+        let (mut inner, mut ext) = test_core();
+        let (sub, mut rx) = test_subscriber("p1");
+        inner.attach(&mut *ext, sub).unwrap();
+
+        let requests: &[&[u8]] = &[
+            br#"{"jsonrpc":"2.0","id":7,"method":"terminal/create","params":{"sessionId":"s1","command":"sh"}}"#,
+            br#"{"jsonrpc":"2.0","id":"w","method":"fs/write_text_file","params":{"path":"/x","content":"y"}}"#,
+            br#"{"jsonrpc":"2.0","id":9,"method":"_vendor/do_something","params":{}}"#,
+            br#"{"jsonrpc":"2.0","id":10,"method":"elicitation/create","params":{}}"#,
+        ];
+        for line in requests {
+            inner.handle_agent_line(&mut *ext, line.to_vec());
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "an unrouted agent request reached a client"
+        );
+        assert_eq!(inner.agent_outbox.len(), requests.len());
+        for (answer, id) in
+            inner
+                .agent_outbox
+                .iter()
+                .zip([json!(7), json!("w"), json!(9), json!(10)])
+        {
+            let v: Value = serde_json::from_slice(answer).unwrap();
+            assert_eq!(v["id"], id);
+            assert_eq!(v["error"]["code"], METHOD_NOT_ROUTED_ERROR_CODE);
+        }
+    }
+
+    #[test]
+    fn an_allowed_update_reaches_clients_and_the_replay() {
+        let (mut inner, mut ext) = test_core();
+        let (sub, mut rx) = test_subscriber("p1");
+        inner.attach(&mut *ext, sub).unwrap();
+        let before = replay_len(&inner);
+
+        inner.handle_agent_line(
+            &mut *ext,
+            br#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hi"}}}}"#
+                .to_vec(),
+        );
+        let got = recv_json(&mut rx);
+        assert_eq!(got["method"], "session/update");
+        assert_eq!(got["params"]["update"]["content"]["text"], "hi");
+        assert_eq!(replay_len(&inner), before + 1);
+    }
+
+    #[test]
+    fn a_client_receives_the_servers_encoding_never_the_agents_bytes() {
+        let (mut inner, mut ext) = test_core();
+        let (sub, mut rx) = test_subscriber("p1");
+        inner.attach(&mut *ext, sub).unwrap();
+
+        // Duplicate keys: the server's parser keeps the last; a first-wins client parser would
+        // read `terminal/create` if the raw bytes were forwarded.
+        inner.handle_agent_line(
+            &mut *ext,
+            br#"{"jsonrpc":"2.0","method":"terminal/create","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"x","text":"y"}}}}"#
+                .to_vec(),
+        );
+        let OutMsg::Frame(bytes) = rx.try_recv().expect("the update is forwarded") else {
+            panic!("expected frame");
+        };
+        let text = std::str::from_utf8(&bytes).unwrap();
+        assert!(
+            !text.contains("terminal/create"),
+            "the agent's duplicate key reached a client: {text}"
+        );
+        assert_eq!(
+            text.matches("\"text\":").count(),
+            1,
+            "a duplicate key survived: {text}"
+        );
+    }
+
+    #[test]
+    fn an_update_for_another_session_is_dropped_not_followed() {
+        let (mut inner, mut ext) = test_core();
+        let (sub, mut rx) = test_subscriber("p1");
+        inner.attach(&mut *ext, sub).unwrap();
+        inner.canonical_session_id = Some("s1".to_string());
+
+        inner.handle_agent_line(
+            &mut *ext,
+            br#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s2","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"elsewhere"}}}}"#
+                .to_vec(),
+        );
+        assert!(rx.try_recv().is_err());
+        assert_eq!(inner.canonical_session_id.as_deref(), Some("s1"));
     }
 
     #[test]
