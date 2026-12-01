@@ -29,6 +29,17 @@ pub const DEFAULT_TOTAL_CAP: u64 = 512 * 1024 * 1024;
 pub const DEFAULT_STDERR_CAP: u64 = 16 * 1024 * 1024;
 const LOCK_FILE: &str = ".lock";
 
+/// Which connection an author spoke on, for a record's `from` (SPEC R-SPT-17).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// A client of the session: an operator, a person, or the launch's own prompt.
+    Client,
+    /// `acp-spotter launch`, on its control connection; its pid is the kernel's (`SO_PEERCRED`).
+    Launcher,
+    /// The keeper, reporting on the control connection after the first prompt: claims.
+    Keeper,
+}
+
 /// Who an input came from, as the journal records it (SPEC R-SPT-17).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct By {
@@ -36,15 +47,78 @@ pub struct By {
     pub sub: String,
     pub conn: String,
     pub pid: Option<i32>,
+    pub source: Source,
 }
 
 impl By {
+    /// A client of the session.
+    pub fn client(class: &'static str, sub: String, conn: String) -> Self {
+        Self {
+            class,
+            sub,
+            conn,
+            pid: None,
+            source: Source::Client,
+        }
+    }
+
+    /// `acp-spotter launch`, with the pid the kernel gave for its connection.
+    pub fn launcher(pid: Option<i32>) -> Self {
+        Self {
+            class: "local",
+            sub: "launch".to_string(),
+            conn: "launch".to_string(),
+            pid,
+            source: Source::Launcher,
+        }
+    }
+
+    /// The keeper; `pid` is the launch's, from the kernel; what the keeper says is its claim.
+    pub fn keeper(pid: i32) -> Self {
+        Self {
+            class: "local",
+            sub: "keeper".to_string(),
+            conn: "launch".to_string(),
+            pid: Some(pid),
+            source: Source::Keeper,
+        }
+    }
+
     fn to_value(&self) -> Value {
         let mut v = json!({"class": self.class, "sub": self.sub, "conn": self.conn});
         if let Some(pid) = self.pid {
             v["pid"] = json!(pid);
         }
         v
+    }
+}
+
+/// Where a record came from (SPEC R-SPT-17): the server's own reading of the connection a message
+/// arrived on, never what the message says of itself. Derived here, so no record goes without it.
+fn from_of(kind: &str, by: Option<&By>, launch: Option<&str>) -> Value {
+    let agent = |stream: &str| {
+        let mut v = json!({"source": "agent", "stream": stream});
+        if let Some(id) = launch {
+            v["launch"] = json!(id);
+        }
+        v
+    };
+    match (kind, by.map(|b| (b.source, b.pid))) {
+        (kind::ACP_OUT, _) => agent("stdout"),
+        (kind::AGENT_STDERR, _) => agent("stderr"),
+        (_, Some((Source::Keeper, pid))) => {
+            json!({"source": "keeper", "pid": pid, "claimed": true})
+        }
+        (kind::LAUNCH, Some((Source::Launcher, pid))) => {
+            let mut v = json!({"source": "launcher", "pid": pid});
+            if let Some(id) = launch {
+                v["launch"] = json!(id);
+            }
+            v
+        }
+        (_, Some((Source::Client, _))) => json!({"source": "client"}),
+        // The server's own records, its notes about a launch included.
+        _ => json!({"source": "spotter"}),
     }
 }
 
@@ -136,6 +210,7 @@ struct Writer {
     failed: Option<String>,
     ended: bool,
     mask: Arc<MaskList>,
+    launch: Option<String>,
     _lock: File,
 }
 
@@ -182,6 +257,7 @@ impl Journal {
                 failed: None,
                 ended: false,
                 mask,
+                launch: None,
                 _lock: lock,
             })),
         })
@@ -197,6 +273,11 @@ impl Journal {
     /// masked with it; `acp.out` arrives masked already.
     pub fn set_mask(&self, mask: Arc<MaskList>) {
         self.inner.lock().expect("journal").mask = mask;
+    }
+
+    /// The launch the agent belongs to, once accepted: the agent's records name it in `from`.
+    pub fn set_launch(&self, id: &str) {
+        self.inner.lock().expect("journal").launch = Some(id.to_string());
     }
 
     /// Why the journal failed, if it did: the session must stop (SPEC R-SPT-19).
@@ -273,6 +354,7 @@ impl Writer {
         obj.insert("s".into(), json!(session.unwrap_or("-")));
         obj.insert("k".into(), json!(kind));
         obj.insert("by".into(), by.map_or(Value::Null, By::to_value));
+        obj.insert("from".into(), from_of(kind, by, self.launch.as_deref()));
         obj.insert("m".into(), m);
         if !cuts.is_empty() {
             obj.insert("cut".into(), Value::Array(cuts));
@@ -605,12 +687,7 @@ mod tests {
         let d = dir("chain");
         let j = Journal::create(&d, "leg-1", &nonce(), Arc::new(MaskList::default())).unwrap();
         start(&j);
-        let by = By {
-            class: "person",
-            sub: "alice".into(),
-            conn: "alice#0".into(),
-            pid: None,
-        };
+        let by = By::client("person", "alice".into(), "alice#0".into());
         j.record(
             kind::ACP_IN,
             Some("s1"),
@@ -628,6 +705,85 @@ mod tests {
             j.record(kind::NOTE, None, None, json!({}), true).is_err(),
             "nothing after the end"
         );
+    }
+
+    fn records(d: &Path) -> Vec<Value> {
+        std::fs::read_to_string(segment_path(d, 1))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn every_record_names_its_origin_and_time() {
+        let d = dir("from");
+        let j = Journal::create(&d, "leg-1", &nonce(), Arc::new(MaskList::default())).unwrap();
+        start(&j);
+        let launch = "ab".repeat(16);
+        j.set_launch(&launch);
+        let person = By::client("person", "alice".into(), "alice#0".into());
+        j.record(
+            kind::LAUNCH,
+            None,
+            Some(&By::launcher(Some(41))),
+            json!({}),
+            false,
+        )
+        .unwrap();
+        j.record(
+            kind::NOTE,
+            None,
+            Some(&By::launcher(Some(41))),
+            json!({}),
+            false,
+        )
+        .unwrap();
+        j.record(kind::ACP_IN, Some("s1"), Some(&person), json!({}), false)
+            .unwrap();
+        j.record(kind::ACP_OUT, Some("s1"), None, json!({}), true)
+            .unwrap();
+        j.record(
+            kind::AGENT_STDERR,
+            None,
+            None,
+            json!({"text": "warn"}),
+            false,
+        )
+        .unwrap();
+        j.record(
+            kind::AGENT_EXIT,
+            None,
+            Some(&By::keeper(41)),
+            json!({}),
+            false,
+        )
+        .unwrap();
+        j.record(kind::AGENT_EOF, None, None, json!({}), true)
+            .unwrap();
+        let froms: Vec<Value> = records(&d).iter().map(|r| r["from"].clone()).collect();
+        assert_eq!(
+            froms,
+            vec![
+                json!({"source": "spotter"}),
+                json!({"source": "launcher", "pid": 41, "launch": launch}),
+                json!({"source": "spotter"}),
+                json!({"source": "client"}),
+                json!({"source": "agent", "stream": "stdout", "launch": launch}),
+                json!({"source": "agent", "stream": "stderr", "launch": launch}),
+                json!({"source": "keeper", "pid": 41, "claimed": true}),
+                json!({"source": "spotter"}),
+            ]
+        );
+        for r in records(&d) {
+            let t = r["t"].as_str().unwrap();
+            // RFC 3339, UTC, to the millisecond: 2026-12-01T09:30:00.123Z
+            assert_eq!(t.len(), 24, "{t}");
+            assert!(
+                t.ends_with('Z') && t.as_bytes()[10] == b'T' && t.as_bytes()[19] == b'.',
+                "{t}"
+            );
+        }
     }
 
     #[test]

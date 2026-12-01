@@ -38,7 +38,9 @@ See [SPEC.md](SPEC.md) for the rules and their status. In short:
   one stream per session, before any client, replay or journal sees them.
 - **The journal** (built, SPT-6). An ordered, hash-chained record of every message in and out,
   in create-only segments, that a host follows with `acp-spotter follow` and resumes
-  from any sequence number.
+  from any sequence number. Every record carries its time and its origin (SPT-18): the agent's
+  stdout or stderr and the launch it belongs to, the launcher, the keeper's claims, a client
+  (with who it was), or Spotter itself.
 - **Attaching to an agent it did not start** (built, SPT-3: `acp-spotter serve
   --config` and `acp-spotter launch`; see the [crate README](crates/acp-spotter/README.md#launcher-mode-spotter-spt-3)
   and [docs/protocol.md](docs/protocol.md)). A launcher starts the agent with a

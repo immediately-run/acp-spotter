@@ -23,7 +23,9 @@ The owner wants Spotter to share deterministic command-line tools as well as age
 
 ### Trust
 
-- **The tool's output** is masked and journalled like an agent's.
+- **The tool's output** is masked and journalled like an agent's. Its records' `from.stream` is
+  the tool's own stream, `stdout` or `stderr`, so a reader can tell them apart (SPEC R-SPT-17,
+  SPT-18).
 
 ### Invariants
 

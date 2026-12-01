@@ -664,6 +664,41 @@ fn the_journal_records_the_session_and_a_follower_reads_it_live() {
             .any(|r| r["k"] == "acp.out" && r.to_string().contains("***"))
     );
 
+    // Every record names its origin and its time (SPT-18): the agent's output by stream and
+    // launch, the launch's prompt as a client's, the keeper's reports as claims.
+    let launch = records
+        .iter()
+        .find(|r| r["k"] == "launch")
+        .expect("the launch is recorded");
+    let launch_id = launch["from"]["launch"]
+        .as_str()
+        .expect("the launch names its id");
+    assert_eq!(launch["from"]["source"], "launcher");
+    assert!(launch["from"]["pid"].is_i64());
+    assert_eq!(prompt["from"], json!({"source": "client"}));
+    for r in &records {
+        assert!(r["from"]["source"].is_string(), "no origin: {r}");
+        assert!(
+            r["t"].as_str().is_some_and(|t| t.ends_with('Z')),
+            "no time: {r}"
+        );
+    }
+    for r in records.iter().filter(|r| r["k"] == "acp.out") {
+        assert_eq!(
+            r["from"],
+            json!({"source": "agent", "stream": "stdout", "launch": launch_id})
+        );
+    }
+    let stderr = records
+        .iter()
+        .find(|r| r["k"] == "agent.stderr")
+        .expect("the agent's stderr is recorded");
+    assert_eq!(
+        stderr["from"],
+        json!({"source": "agent", "stream": "stderr", "launch": launch_id})
+    );
+    assert!(stderr["m"]["text"].as_str().unwrap().contains("mock_acp"));
+
     // The host's own check: h_0 from the run's mux id and nonce, which the host knows.
     let h0 = acp_spotter::journal::hex(&acp_spotter::journal::h0("leg-1", &[0xab; 32]));
     let verified = Command::new(spotter())

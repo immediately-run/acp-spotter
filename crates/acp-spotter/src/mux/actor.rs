@@ -668,30 +668,21 @@ impl MuxCore {
             .get(peer_id)
             .and_then(|s| s.authority.clone());
         Some(match authority {
-            Some(who) => By {
-                class: match who.class {
+            Some(who) => By::client(
+                match who.class {
                     crate::authority::AuthorClass::Operator => "operator",
                     crate::authority::AuthorClass::Person => "person",
                     crate::authority::AuthorClass::Local => "local",
                 },
-                sub: who.sub.clone(),
-                conn: peer_id.to_string(),
-                pid: None,
-            },
+                who.sub.clone(),
+                peer_id.to_string(),
+            ),
             // The server's own launch client sends the launch's first prompt, which repository
             // code wrote: `local`, a claim (SPEC R-SPT-4).
-            None if peer_id == crate::launcher::LAUNCH_PEER_ID => By {
-                class: "local",
-                sub: "leg-script".to_string(),
-                conn: peer_id.to_string(),
-                pid: None,
-            },
-            None => By {
-                class: "person",
-                sub: peer_id.to_string(),
-                conn: peer_id.to_string(),
-                pid: None,
-            },
+            None if peer_id == crate::launcher::LAUNCH_PEER_ID => {
+                By::client("local", "leg-script".to_string(), peer_id.to_string())
+            }
+            None => By::client("person", peer_id.to_string(), peer_id.to_string()),
         })
     }
 
