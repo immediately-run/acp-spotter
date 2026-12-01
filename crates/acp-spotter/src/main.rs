@@ -5,6 +5,7 @@ use std::sync::Arc;
 use acp_spotter::agent_config;
 use acp_spotter::cli::{self, Command};
 use acp_spotter::config::LauncherConfig;
+use acp_spotter::join::JoinVerifier;
 use acp_spotter::launch;
 use acp_spotter::launcher::Launcher;
 use acp_spotter::mux::MuxRegistry;
@@ -87,7 +88,23 @@ async fn serve_launcher(path: std::path::PathBuf) -> Result<()> {
         config.mux_id.clone(),
         cli::ClientToolPolicy::block_by_default(),
     );
-    let app = server::launcher_router(server::AppState::new(Arc::clone(&registry)));
+    let joins = Arc::new(server::PersonJoins {
+        verifier: JoinVerifier::new(
+            &config.join_keys,
+            &config.mux_id,
+            &config.nonce,
+            config.issued_at,
+        )
+        .map_err(anyhow::Error::msg)?,
+        view_only: config.view_only,
+        steer_modes: Arc::new(config.steer_modes.clone()),
+        steer_config_options: Arc::new(config.steer_config_options.clone()),
+        connections: std::sync::atomic::AtomicU64::new(0),
+    });
+    if config.join_keys.is_empty() {
+        tracing::warn!("no join keys configured: no person can join this session");
+    }
+    let app = server::launcher_router(server::AppState::launcher(Arc::clone(&registry), joins));
     let listener = tokio::net::TcpListener::bind(config.listen)
         .await
         .with_context(|| format!("bind {}", config.listen))?;

@@ -126,9 +126,9 @@ to run; it makes a session safe to share, as far as §12 says.
 
   In the launcher mode, `/debug/sessions` and `/acp/sessions` are off, the only mux id served is
   the configured one, and a request naming another is closed before anything is allocated
-  (`built`, SPT-3, as are both Unix sockets and their uid checks). The WebSocket still
-  authenticates nobody until joins (SPT-4).
-- **R-SPT-8 (the author is the transport's).** `planned` An input's author is the author class and
+  (`built`, SPT-3, as are both Unix sockets and their uid checks; the WebSocket's joins, SPT-4).
+  The operator socket as an ACP client connection is not built (SPT-16).
+- **R-SPT-8 (the author is the transport's).** `partly` (SPT-4: authors from the transport, `_meta.spotter` stripped both ways, server-made labels; the echo and `_spotter/input` are SPT-7's) An input's author is the author class and
   identity of the connection it arrived on. The server strips every `_meta.spotter` key, at every
   depth, from everything clients and the agent send, and adds its own. Prompts reach the agent
   without their author. Under ACP v1 the server echoes each prompt, when it is sent to the agent,
@@ -137,7 +137,7 @@ to run; it makes a session safe to share, as far as §12 says.
   configuration changes, permission answers) is announced to all clients as `_spotter/input`
   with its author. Display labels are the server's, from the join's `sub` and the connection
   number; a client's `peer_id`, `peer_name`, `role` and `clientId` are ignored.
-- **R-SPT-9 (a join).** `planned` A join is a compact JWS whose header has `alg` `EdDSA` (Ed25519)
+- **R-SPT-9 (a join).** `built` (SPT-4) A join is a compact JWS whose header has `alg` `EdDSA` (Ed25519)
   and a `kid`; the key is chosen only from the configured public keys by `kid`; a header with
   `jwk`, `jku`, `x5u`, `x5c` or `crit` is refused. Claims: `sub` (the person), `mux` (the mux id),
   `aud` (the configuration's nonce, so a join is good for one run only), `mode`, `iat`, `exp` and
@@ -154,7 +154,7 @@ to run; it makes a session safe to share, as far as §12 says.
   connection, and the roster does not change, until the join verifies. A refused or late join
   closes the connection with code 4401. A connection is closed at its join's `exp` (code 4408);
   the client reconnects with a fresh join. A closed connection's queued prompts are dropped.
-- **R-SPT-10 (view and steer).** `planned` Replaced by §5's table. A mux id marked `view-only` in
+- **R-SPT-10 (view and steer).** `partly` (SPT-4: `view-only` makes every person `view`; its permission requests answered by the default is SPT-13's) Replaced by §5's table. A mux id marked `view-only` in
   the configuration (Baton's autonomous legs) is view for every person whatever the join says,
   and the agent's permission requests there are answered by the configured default,
   synchronously, before any client sees them, and offered to no one.
@@ -196,7 +196,7 @@ to run; it makes a session safe to share, as far as §12 says.
     `_spotter/detach`; `after_message`, which acp-mux silently treated as `full`, is refused until
     it works.
   - `--unsafe-debug-client-tool-broadcast` is refused in the launcher mode (R-SPT-26).
-- **R-SPT-32 (the authority table).** `planned` What each author may send. Everything not listed is
+- **R-SPT-32 (the authority table).** `built` (SPT-4, for persons and the server's own launch client; the operator's ACP connection is SPT-16) What each author may send. Everything not listed is
   refused with the code R-SPT-28 names (a request) or dropped with a `note` (a notification or a
   response). `_`-extension methods other than `_spotter/*` are refused for every client.
 
@@ -361,7 +361,7 @@ to run; it makes a session safe to share, as far as §12 says.
   message decides what it is: `_spotter/hello` binds it as an agent stream; anything else makes it
   a client or control connection. Each method's params are listed in `docs/protocol.md`, which
   SPT-3 writes with the code.
-- **R-SPT-28 (errors and close codes).** `planned` Spotter's JSON-RPC errors use codes outside ACP's
+- **R-SPT-28 (errors and close codes).** `partly` (SPT-4: `-33001`, `-33004`, 4401, 4408; SPT-3: `-33002`, `-33003`; SPT-12: `-32601`) Spotter's JSON-RPC errors use codes outside ACP's
   (`-32000` is ACP's "authentication required"; `-32002` its unknown session):
   `-33001` not permitted (§5), `-33002` busy or queue full, `-33003` invalid launch or hello,
   `-33004` not in scope for 0.1; `-32601` for a method not routed (`built` for agent requests,

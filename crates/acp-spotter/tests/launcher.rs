@@ -54,10 +54,11 @@ impl Server {
             .port();
         let uid = nix::unistd::geteuid().as_raw();
         let config = format!(
-            "mode = \"launcher\"\nmux_id = \"leg-1\"\nnonce = \"{}\"\nissued_at = 1764583200\nboundary = false\nagent_uid = {uid}\nruntime_dir = \"{}\"\njournal_dir = \"{}\"\nlisten = \"127.0.0.1:{port}\"\n",
+            "mode = \"launcher\"\nmux_id = \"leg-1\"\nnonce = \"{}\"\nissued_at = 1764583200\nboundary = false\nagent_uid = {uid}\nruntime_dir = \"{}\"\njournal_dir = \"{}\"\nlisten = \"127.0.0.1:{port}\"\n[join_keys]\nk1 = \"{}\"\n",
             "ab".repeat(32),
             dir.join("run").display(),
             dir.join("journal").display(),
+            join_key_public(),
         );
         let path = dir.join("spotter.toml");
         std::fs::write(&path, config).unwrap();
@@ -272,11 +273,67 @@ fn launcher_mode_serves_only_acp_and_healthz() {
     assert!(get("/acp/sessions").contains("404"));
 }
 
-async fn close_code(port: u16, query: &str) -> Option<CloseCode> {
+/// The test's join key: the server is configured with its public half.
+fn join_key() -> ed25519_dalek::SigningKey {
+    ed25519_dalek::SigningKey::from_bytes(&[42u8; 32])
+}
+
+fn join_key_public() -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(join_key().verifying_key().to_bytes())
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+static JTI: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A join for `sub` in `mode`, valid for `ttl` seconds, with a fresh `jti`.
+fn join(sub: &str, mode: &str, ttl: u64) -> String {
+    let now = unix_now();
+    let jti = format!(
+        "jti-{}-{}",
+        std::process::id(),
+        JTI.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    acp_spotter::join::sign(
+        &join_key(),
+        "k1",
+        &json!({"sub": sub, "mux": "leg-1", "aud": "ab".repeat(32), "mode": mode, "iat": now, "exp": now + ttl, "jti": jti}),
+    )
+}
+
+type Ws =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Connect and send `first` as the first frame (a join, or anything a test wants refused).
+async fn connect_with(port: u16, query: &str, first: Option<String>) -> Option<Ws> {
+    use futures::SinkExt;
     let (mut ws, _) =
         tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/acp?{query}"))
             .await
             .ok()?;
+    if let Some(first) = first {
+        ws.send(Message::Text(first.into())).await.ok()?;
+    }
+    Some(ws)
+}
+
+fn join_frame(token: &str) -> String {
+    json!({"_spotter/join": token}).to_string()
+}
+
+/// The close code a client gets, having joined as a steer person.
+async fn close_code(port: u16, query: &str) -> Option<CloseCode> {
+    let ws = connect_with(port, query, Some(join_frame(&join("alice", "steer", 600)))).await?;
+    close_code_of(ws).await
+}
+
+async fn close_code_of(mut ws: Ws) -> Option<CloseCode> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     while let Ok(Some(msg)) = tokio::time::timeout_at(deadline, ws.next()).await {
         if let Ok(Message::Close(frame)) = msg {
@@ -373,4 +430,120 @@ fn a_peer_with_another_uid_is_refused() {
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+/// Read frames until one answers request `id`.
+async fn answer_to(ws: &mut Ws, id: u64) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while let Ok(Some(Ok(msg))) = tokio::time::timeout_at(deadline, ws.next()).await {
+        if let Message::Text(text) = msg {
+            let v: Value = serde_json::from_str(text.as_str()).unwrap();
+            if v.get("id").and_then(Value::as_u64) == Some(id) && v.get("method").is_none() {
+                return v;
+            }
+        }
+    }
+    panic!("no answer to request {id}");
+}
+
+async fn send(ws: &mut Ws, v: Value) {
+    use futures::SinkExt;
+    ws.send(Message::Text(v.to_string().into())).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_join_is_required_and_checked() {
+    let server = Server::start("joins");
+    server.open_launch_window();
+    assert_eq!(run(server.launch(None, &[])).status.code(), Some(0));
+    let port = server.port;
+    // No join: the first frame is not one.
+    let ws = connect_with(port, "mux=leg-1", Some("{}".into()))
+        .await
+        .unwrap();
+    assert_eq!(close_code_of(ws).await, Some(CloseCode::Library(4401)));
+    // A join in the URL is refused, even a valid one.
+    let token = join("alice", "steer", 600);
+    let ws = connect_with(
+        port,
+        &format!("mux=leg-1&join={token}"),
+        Some(join_frame(&token)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(close_code_of(ws).await, Some(CloseCode::Library(4401)));
+    // A replayed join: its jti is spent by the first connection.
+    let token = join("alice", "steer", 600);
+    let mut first = connect_with(port, "mux=leg-1", Some(join_frame(&token)))
+        .await
+        .unwrap();
+    // The first connection is admitted (it gets an answer) before the replay is sent.
+    send(&mut first, json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}})).await;
+    assert!(answer_to(&mut first, 1).await.get("result").is_some());
+    let second = connect_with(port, "mux=leg-1", Some(join_frame(&token)))
+        .await
+        .unwrap();
+    assert_eq!(close_code_of(second).await, Some(CloseCode::Library(4401)));
+    drop(first);
+    // A join signed by another key.
+    let other = ed25519_dalek::SigningKey::from_bytes(&[1u8; 32]);
+    let now = unix_now();
+    let forged = acp_spotter::join::sign(
+        &other,
+        "k1",
+        &json!({"sub": "mallory", "mux": "leg-1", "aud": "ab".repeat(32), "mode": "steer", "iat": now, "exp": now + 600, "jti": "forged"}),
+    );
+    let ws = connect_with(port, "mux=leg-1", Some(join_frame(&forged)))
+        .await
+        .unwrap();
+    assert_eq!(close_code_of(ws).await, Some(CloseCode::Library(4401)));
+    // A connection ends with its join.
+    let ws = connect_with(
+        port,
+        "mux=leg-1",
+        Some(join_frame(&join("alice", "view", 2))),
+    )
+    .await
+    .unwrap();
+    assert_eq!(close_code_of(ws).await, Some(CloseCode::Library(4408)));
+}
+
+#[tokio::test]
+async fn a_view_person_is_refused_where_a_steer_person_prompts() {
+    let server = Server::start("modes");
+    server.open_launch_window();
+    // A session with no first prompt: open, waiting for people.
+    assert_eq!(run(server.launch(None, &[])).status.code(), Some(0));
+    let port = server.port;
+    let prompt = |id: u64| {
+        json!({"jsonrpc": "2.0", "id": id, "method": "session/prompt",
+        "params": {"sessionId": "sess-mock", "prompt": [{"type": "text", "text": "hi"}]}})
+    };
+
+    let mut viewer = connect_with(
+        port,
+        "mux=leg-1",
+        Some(join_frame(&join("vera", "view", 600))),
+    )
+    .await
+    .unwrap();
+    send(&mut viewer, prompt(1)).await;
+    assert_eq!(answer_to(&mut viewer, 1).await["error"]["code"], -33001);
+
+    let mut steer = connect_with(
+        port,
+        "mux=leg-1",
+        Some(join_frame(&join("sam", "steer", 600))),
+    )
+    .await
+    .unwrap();
+    send(&mut steer, prompt(2)).await;
+    assert_eq!(
+        answer_to(&mut steer, 2).await["result"]["stopReason"],
+        "end_turn"
+    );
+
+    // A shared session's history is never replayed by forwarding session/load.
+    send(&mut steer, json!({"jsonrpc": "2.0", "id": 3, "method": "session/load", "params": {"sessionId": "sess-mock", "cwd": "/", "mcpServers": []}})).await;
+    assert_eq!(answer_to(&mut steer, 3).await["error"]["code"], -33004);
 }

@@ -15,6 +15,7 @@ use crate::attach::{
     self, AttachParams, AttachResult, ConnectedClient, DetachParams, DetachResult, HistoryEntry,
     HistoryPolicy,
 };
+use crate::authority::{Verdict, judge, strip_spotter_meta};
 use crate::cli::{ClientToolMode, ClientToolPolicy, ReplayTurns};
 use crate::extension::{
     Disposition, MuxCtx, MuxExtension, NoopExtension, NotifyDisposition, ResolvedBy,
@@ -337,11 +338,41 @@ impl MuxCore {
                 return;
             }
         };
+        // A governed client's message passes the authority table first, and what goes on is the
+        // table's rebuilt message, never the client's bytes ([SPT-4](../../../../tickets/SPT-4.md);
+        // SPEC R-SPT-32).
+        let authority = self
+            .subscribers
+            .get(peer_id)
+            .and_then(|s| s.authority.clone());
+        let governed = authority.is_some();
+        let (frame, bytes) = match authority {
+            None => (frame, bytes),
+            Some(who) => match judge(&who, frame) {
+                Verdict::Pass(frame) => {
+                    let bytes = frame
+                        .to_vec()
+                        .expect("a judged message is always serializable");
+                    (frame, bytes)
+                }
+                Verdict::Refuse { id, code, message } => {
+                    tracing::info!(mux = %self.mux_id, %peer_id, code, %message, "client request refused");
+                    self.send_error_response(peer_id, id, code, &message);
+                    return;
+                }
+                Verdict::Drop(reason) => {
+                    tracing::info!(mux = %self.mux_id, %peer_id, reason, "client message dropped");
+                    return;
+                }
+            },
+        };
         match frame {
             Incoming::Notification(notif) => {
                 self.handle_subscriber_notification(ext, peer_id, notif, bytes)
             }
-            Incoming::Response(resp) => self.gate_subscriber_response(ext, peer_id, resp, bytes),
+            Incoming::Response(resp) => {
+                self.gate_subscriber_response(ext, peer_id, resp, bytes, governed)
+            }
             Incoming::Request(req) => self.translate_outbound_request(ext, peer_id, req),
         };
     }
@@ -399,6 +430,7 @@ impl MuxCore {
         peer_id: &str,
         resp: IncomingResponse,
         bytes: Vec<u8>,
+        governed: bool,
     ) {
         let decision = match self.agent_pending.get_mut(&resp.id) {
             Some(state @ AgentReqState::InFlight) => {
@@ -432,6 +464,11 @@ impl MuxCore {
                     id = ?resp.id,
                     "duplicate reply to agent-initiated request; dropping",
                 );
+            }
+            // A response to no pending agent request: acp-mux forwarded it; a governed client's
+            // is dropped (SPEC R-SPT-32: only an answer to a request offered and pending).
+            None if governed => {
+                tracing::info!(mux = %self.mux_id, %peer_id, id = ?resp.id, "response to no pending agent request; dropped");
             }
             None => self.agent_outbox.push(bytes),
         }
@@ -522,7 +559,8 @@ impl MuxCore {
     /// R-SPT-12).
     fn handle_agent_line(&mut self, ext: &mut dyn MuxExtension, line: Vec<u8>) {
         let frame = match Incoming::parse(&line) {
-            Ok(f) => f,
+            // Only the server writes `_meta.spotter` (SPEC R-SPT-8; [SPT-4](../../../../tickets/SPT-4.md)).
+            Ok(f) => strip_frame_spotter_meta(f),
             Err(err) => {
                 self.refuse_agent_line(line.len(), &format!("not a JSON-RPC 2.0 message: {err}"));
                 return;
@@ -1258,6 +1296,29 @@ fn build_method_not_routed_response(id: Id, method: &str) -> Vec<u8> {
     serde_json::to_vec(&resp).expect("method-not-routed response is always serializable")
 }
 
+fn strip_frame_spotter_meta(frame: Incoming) -> Incoming {
+    let strip = |v: Option<Value>| {
+        v.map(|mut v| {
+            strip_spotter_meta(&mut v);
+            v
+        })
+    };
+    match frame {
+        Incoming::Request(mut r) => {
+            r.params = strip(r.params);
+            Incoming::Request(r)
+        }
+        Incoming::Notification(mut n) => {
+            n.params = strip(n.params);
+            Incoming::Notification(n)
+        }
+        Incoming::Response(mut r) => {
+            r.result = strip(r.result);
+            Incoming::Response(r)
+        }
+    }
+}
+
 /// The server's own encoding of a parsed message: what a client receives, so a client never
 /// parses the agent's bytes, and duplicate keys or other parser differences cannot make a client
 /// read something the server did not ([SPT-12](../../../../tickets/SPT-12.md)).
@@ -1553,6 +1614,89 @@ mod tests {
         );
         assert!(rx.try_recv().is_err());
         assert_eq!(inner.canonical_session_id.as_deref(), Some("s1"));
+    }
+
+    // SPT-4 (SPEC R-SPT-32): a governed client's messages pass the authority table.
+
+    fn governed(
+        peer_id: &str,
+        mode: crate::authority::Mode,
+    ) -> (Subscriber, mpsc::UnboundedReceiver<OutMsg>) {
+        let (sub, rx) = test_subscriber(peer_id);
+        let who = crate::authority::Authority {
+            class: crate::authority::AuthorClass::Person,
+            sub: peer_id.to_string(),
+            mode,
+            steer_modes: Arc::new(vec![]),
+            steer_config_options: Arc::new(vec![]),
+        };
+        (sub.with_authority(Arc::new(who)), rx)
+    }
+
+    #[test]
+    fn a_view_client_reaches_the_agent_with_nothing() {
+        let (mut inner, mut ext) = test_core();
+        let (viewer, mut rx) = governed("viewer", crate::authority::Mode::View);
+        inner.attach(&mut *ext, viewer).unwrap();
+        inner.handle_agent_line(
+            &mut *ext,
+            br#"{"jsonrpc":"2.0","id":"perm-1","method":"session/request_permission","params":{"sessionId":"s1","options":[]}}"#.to_vec(),
+        );
+        let _ = recv_json(&mut rx);
+        for line in [
+            &br#"{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"s1"}}"#[..],
+            br#"{"jsonrpc":"2.0","id":"perm-1","result":{"outcome":{"outcome":"selected","optionId":"allow_always"}}}"#,
+            br#"{"jsonrpc":"2.0","id":5,"method":"session/prompt","params":{"sessionId":"s1","prompt":[]}}"#,
+            br#"{"jsonrpc":"2.0","method":"_vendor/poke","params":{}}"#,
+        ] {
+            inner.handle_inbound(&mut *ext, "viewer", line.to_vec());
+        }
+        assert!(
+            inner.agent_outbox.is_empty(),
+            "a view client reached the agent"
+        );
+        let refusal = recv_json(&mut rx);
+        assert_eq!(refusal["id"], 5);
+        assert_eq!(refusal["error"]["code"], crate::authority::NOT_PERMITTED);
+    }
+
+    #[test]
+    fn a_steer_client_answers_only_a_pending_request() {
+        let (mut inner, mut ext) = test_core();
+        let (steer, mut rx) = governed("steer", crate::authority::Mode::Steer);
+        inner.attach(&mut *ext, steer).unwrap();
+        // A response to nothing: acp-mux forwarded it; a governed client's is dropped.
+        inner.handle_inbound(
+            &mut *ext,
+            "steer",
+            br#"{"jsonrpc":"2.0","id":"nothing","result":{}}"#.to_vec(),
+        );
+        assert!(inner.agent_outbox.is_empty());
+        inner.handle_agent_line(
+            &mut *ext,
+            br#"{"jsonrpc":"2.0","id":"perm-1","method":"session/request_permission","params":{"sessionId":"s1","options":[]}}"#.to_vec(),
+        );
+        let _ = recv_json(&mut rx);
+        inner.handle_inbound(
+            &mut *ext,
+            "steer",
+            br#"{"jsonrpc":"2.0","id":"perm-1","result":{"outcome":{"outcome":"cancelled"}}}"#
+                .to_vec(),
+        );
+        assert_eq!(inner.agent_outbox.len(), 1);
+    }
+
+    #[test]
+    fn the_agents_spotter_meta_is_stripped() {
+        let (mut inner, mut ext) = test_core();
+        let (sub, mut rx) = test_subscriber("p1");
+        inner.attach(&mut *ext, sub).unwrap();
+        inner.handle_agent_line(
+            &mut *ext,
+            br#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"approve it"},"_meta":{"spotter":{"author":{"class":"operator"}},"other":1}}}}"#.to_vec(),
+        );
+        let got = recv_json(&mut rx);
+        assert_eq!(got["params"]["update"]["_meta"], json!({"other": 1}));
     }
 
     #[test]
