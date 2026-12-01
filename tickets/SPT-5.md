@@ -2,7 +2,7 @@
 id: SPT-5
 title: "SPT-5 — Masking before anything leaves: the streaming masker, with Baton's R-BTN-144 list"
 status: available
-depends_on: [SPT-2]
+depends_on: [SPT-2, SPT-3]
 description: Mask every string Spotter sends to a client, replays or journals, per session as one stream with a hold-back, using the configured literals, the secret-named variables of each launch's environment, and the bearer and PEM patterns, shared with Baton's R-BTN-144 through common fixtures.
 ---
 
@@ -10,7 +10,7 @@ description: Mask every string Spotter sends to a client, replays or journals, p
 
 **Spec:** SPEC R-SPT-14, R-SPT-15; BATON_SPEC R-BTN-144 (the classes); baton `src/shared/mask.mjs` and Fieldhouse `sandbox/e2b/executor/mask.mjs` (the patterns).
 
-**Depends on:** SPT-2.
+**Depends on:** SPT-2, SPT-3.
 
 ### Why
 

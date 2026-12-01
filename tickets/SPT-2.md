@@ -38,12 +38,14 @@ None: a review.
 
 ### Exit criteria
 
-- [ ] Both reviews done, every finding closed.
+- [x] Both reviews done, every finding closed.
 - [ ] §14 answered, each in §13.
-- [ ] The facts SPT-3 and SPT-4 rest on checked.
+- [x] The facts SPT-3 and SPT-4 rest on checked.
 
 ## Status
 
 _filed 2026-12-01._
 
 _2026-12-01: claimed by Claude._
+
+_2026-12-01: both reviews done (A: 25 findings, B: 19 and seven false claims in §12); every finding closed by an amendment or a reply in docs/review/2026-12-01-spt-2.md; SPEC.md revised (R-SPT-26 to R-SPT-32 added, R-SPT-6's prompter withdrawn from 0.1, §12 rewritten); tickets rescoped and SPT-12 to SPT-15 filed; facts checked (socket stdio with claude-agent-acp 0.113.0, peer_cred across uids, ACP v2 Preview and v1 subagents). Left: the owner's answers to §14._

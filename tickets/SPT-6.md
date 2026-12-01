@@ -2,7 +2,7 @@
 id: SPT-6
 title: "SPT-6 — The journal and its follower: ordered, hash-chained, create-only segments, read with `acp-spotter follow`"
 status: available
-depends_on: [SPT-2, SPT-5]
+depends_on: [SPT-2, SPT-3, SPT-5]
 description: "Replace acp-mux's replay store with the journal: one per mux id, each message recorded once with its author, hash-chained from the embedding's nonce, in capped 16 MiB segments; replay served from it; `acp-spotter follow --from --expect` streams it and refuses a history that does not continue."
 ---
 
@@ -10,7 +10,7 @@ description: "Replace acp-mux's replay store with the journal: one per mux id, e
 
 **Spec:** SPEC R-SPT-16 to R-SPT-20; R-SPT-5 (the observed and claimed kinds).
 
-**Depends on:** SPT-2, SPT-5.
+**Depends on:** SPT-2, SPT-3, SPT-5.
 
 ### Why
 

@@ -2,7 +2,7 @@
 id: SPT-8
 title: "SPT-8 — Plain command-line tools as ACP sessions: the one-shot adapter, and a pseudo-terminal for tools that need one"
 status: available
-depends_on: [SPT-3]
+depends_on: [SPT-3, SPT-5, SPT-6]
 description: "acp-spotter launch --plain runs a program that does not speak ACP as one prompt: its stdin from the prompt, its stdout and stderr as message chunks, its exit settling the prompt, cancel as SIGINT then SIGTERM; --pty gives it a pseudo-terminal the keeper relays."
 ---
 
@@ -10,7 +10,7 @@ description: "acp-spotter launch --plain runs a program that does not speak ACP 
 
 **Spec:** SPEC R-SPT-21, R-SPT-22.
 
-**Depends on:** SPT-3.
+**Depends on:** SPT-3, SPT-5, SPT-6.
 
 ### Why
 

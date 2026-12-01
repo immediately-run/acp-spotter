@@ -2,7 +2,7 @@
 id: SPT-9
 title: "SPT-9 — Lifecycle: `drain` on the operator socket, and no idle timeout in the launcher mode"
 status: available
-depends_on: [SPT-3, SPT-6]
+depends_on: [SPT-3, SPT-4, SPT-6]
 description: drain refuses new input, cancels prompts, closes agents' stdin, asks keepers to stop their agents and writes spotter.end within a bound; in the launcher mode no client leaving ever ends the session.
 ---
 
@@ -10,7 +10,7 @@ description: drain refuses new input, cancels prompts, closes agents' stdin, ask
 
 **Spec:** SPEC R-SPT-23, R-SPT-24.
 
-**Depends on:** SPT-3, SPT-6.
+**Depends on:** SPT-3, SPT-4, SPT-6.
 
 ### Why
 
