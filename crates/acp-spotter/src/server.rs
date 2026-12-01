@@ -18,6 +18,8 @@ use serde::Deserialize;
 use serde::Serialize;
 use tokio::sync::mpsc;
 
+use crate::authority::{AuthorClass, Authority, Mode};
+use crate::join::JoinVerifier;
 use crate::mux::registry::{ControlPlaneSessionListError, MuxRegistry, RegistryError};
 use crate::mux::{MuxMsg, MuxSnapshot};
 use crate::subscriber::{OutMsg, Subscriber};
@@ -30,20 +32,52 @@ pub const CLOSE_CODE_INTERNAL: u16 = 1011;
 /// The session is not running yet (launcher mode, before the launch): try again later.
 pub const CLOSE_CODE_TRY_AGAIN: u16 = 1013;
 
+/// WebSocket close codes for joins (SPEC R-SPT-28).
+pub const CLOSE_CODE_JOIN_REFUSED: u16 = 4401;
+pub const CLOSE_CODE_JOIN_EXPIRED: u16 = 4408;
+/// How long a client has to send its join (SPEC R-SPT-9).
+pub const JOIN_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Launcher mode's people: who may join, and as what ([SPT-4](../../../tickets/SPT-4.md); SPEC
+/// R-SPT-9, R-SPT-10).
+pub struct PersonJoins {
+    pub verifier: JoinVerifier,
+    pub view_only: bool,
+    pub steer_modes: Arc<Vec<String>>,
+    pub steer_config_options: Arc<Vec<String>>,
+    pub connections: std::sync::atomic::AtomicU64,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub registry: Arc<MuxRegistry>,
+    /// Launcher mode: every WebSocket client presents a join. `None` keeps acp-mux's open attach
+    /// (spawn mode, for local use).
+    pub joins: Option<Arc<PersonJoins>>,
 }
 
 impl AppState {
     pub fn new(registry: Arc<MuxRegistry>) -> Self {
-        Self { registry }
+        Self {
+            registry,
+            joins: None,
+        }
+    }
+
+    pub fn launcher(registry: Arc<MuxRegistry>, joins: Arc<PersonJoins>) -> Self {
+        Self {
+            registry,
+            joins: Some(joins),
+        }
     }
 }
 
 #[derive(Debug, Deserialize)]
 pub struct AttachQuery {
     pub mux: Option<String>,
+    /// A join in the URL is refused (SPEC R-SPT-9): it would land in logs.
+    pub join: Option<String>,
+    pub token: Option<String>,
     pub peer_id: Option<String>,
     pub peer_name: Option<String>,
     pub role: Option<String>,
@@ -135,6 +169,9 @@ async fn acp_attach(
 }
 
 async fn handle_attach(state: AppState, q: AttachQuery, mut socket: WebSocket) {
+    if let Some(joins) = state.joins.clone() {
+        return handle_join(state, joins, q, socket).await;
+    }
     let validated = match validate(&q) {
         Ok(v) => v,
         Err(reason) => {
@@ -160,50 +197,161 @@ async fn handle_attach(state: AppState, q: AttachQuery, mut socket: WebSocket) {
         outbound_tx,
     );
 
-    let handle = match state.registry.attach(&mux, subscriber).await {
-        Ok(h) => h,
-        Err(RegistryError::PeerIdInUse) => {
-            tracing::warn!(%mux, %peer_id, "peer_id collision");
-            close_with(
-                &mut socket,
-                CLOSE_CODE_PEER_CONFLICT,
-                "peer_id already attached to this mux",
-            )
-            .await;
-            return;
+    let Some(handle) = attach_or_close(&state, &mux, &peer_id, subscriber, &mut socket).await
+    else {
+        return;
+    };
+    tracing::info!(%mux, %peer_id, "subscriber attached");
+    run_connection(handle, socket, outbound_rx, peer_id, mux).await;
+}
+
+/// A launcher-mode client: its first frame is its join, and nothing reaches it, nor changes the
+/// roster, until the join verifies (SPEC R-SPT-9; [SPT-4](../../../tickets/SPT-4.md)).
+async fn handle_join(
+    state: AppState,
+    joins: Arc<PersonJoins>,
+    q: AttachQuery,
+    mut socket: WebSocket,
+) {
+    if q.join.is_some() || q.token.is_some() {
+        close_with(
+            &mut socket,
+            CLOSE_CODE_JOIN_REFUSED,
+            "a join in the URL is refused",
+        )
+        .await;
+        return;
+    }
+    let Some(mux) = q.mux.clone().filter(|m| is_valid_mux_id(m)) else {
+        close_with(&mut socket, CLOSE_CODE_BAD_QUERY, "missing or invalid ?mux").await;
+        return;
+    };
+    let token = match tokio::time::timeout(JOIN_WINDOW, socket.recv()).await {
+        Ok(Some(Ok(Message::Text(text)))) if text.len() <= crate::join::MAX_FRAME_BYTES => {
+            serde_json::from_str::<serde_json::Value>(text.as_str())
+                .ok()
+                .and_then(|v| {
+                    v.get("_spotter/join")
+                        .and_then(|t| t.as_str())
+                        .map(str::to_string)
+                })
         }
-        Err(RegistryError::AgentCmdMissing) => {
-            tracing::error!("attach refused: --agent-cmd not configured");
-            close_with(
-                &mut socket,
-                CLOSE_CODE_INTERNAL,
-                "server has no --agent-cmd configured",
-            )
-            .await;
-            return;
-        }
-        Err(RegistryError::AgentSpawn(err)) => {
-            tracing::error!(error = %err, "agent spawn failed");
-            close_with(&mut socket, CLOSE_CODE_INTERNAL, "agent spawn failed").await;
-            return;
-        }
-        Err(RegistryError::ActorUnreachable) => {
-            tracing::error!("mux actor unreachable mid-attach");
-            close_with(&mut socket, CLOSE_CODE_INTERNAL, "mux unreachable").await;
-            return;
-        }
-        Err(RegistryError::UnknownMux) => {
-            close_with(&mut socket, CLOSE_CODE_BAD_QUERY, "unknown mux id").await;
-            return;
-        }
-        Err(RegistryError::NotReady | RegistryError::AlreadyLaunched) => {
-            close_with(&mut socket, CLOSE_CODE_TRY_AGAIN, "session not running").await;
+        _ => None,
+    };
+    let Some(token) = token else {
+        close_with(
+            &mut socket,
+            CLOSE_CODE_JOIN_REFUSED,
+            "no join in the first frame",
+        )
+        .await;
+        return;
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let join = match joins.verifier.verify(&token, now) {
+        Ok(join) => join,
+        Err(err) => {
+            tracing::warn!(error = %err, "join refused");
+            close_with(&mut socket, CLOSE_CODE_JOIN_REFUSED, "join refused").await;
             return;
         }
     };
+    let mode = if joins.view_only {
+        Mode::View
+    } else {
+        join.mode
+    };
+    let n = joins
+        .connections
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // The label is the server's, from the join's subject (SPEC R-SPT-8); the query's are ignored.
+    let peer_id = format!("{}#{n}", join.sub);
+    let authority = Arc::new(Authority {
+        class: AuthorClass::Person,
+        sub: join.sub.clone(),
+        mode,
+        steer_modes: Arc::clone(&joins.steer_modes),
+        steer_config_options: Arc::clone(&joins.steer_config_options),
+    });
+    let (outbound_tx, outbound_rx) = mpsc::unbounded_channel::<OutMsg>();
+    let expire_tx = outbound_tx.clone();
+    let subscriber = Subscriber::new(
+        peer_id.clone(),
+        Some(join.sub.clone()),
+        Some(match mode {
+            Mode::View => "view".to_string(),
+            Mode::Steer => "steer".to_string(),
+        }),
+        q.replay.as_deref() == Some("skip"),
+        outbound_tx,
+    )
+    .with_authority(authority);
+    let Some(handle) = attach_or_close(&state, &mux, &peer_id, subscriber, &mut socket).await
+    else {
+        return;
+    };
+    tracing::info!(%mux, %peer_id, ?mode, "person joined");
+    // A connection ends with its join (SPEC R-SPT-9).
+    let until_exp = join.exp.saturating_sub(now);
+    let expiry = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(until_exp)).await;
+        let _ = expire_tx.send(OutMsg::Close {
+            code: CLOSE_CODE_JOIN_EXPIRED,
+            reason: "join expired".to_string(),
+        });
+    });
+    run_connection(handle, socket, outbound_rx, peer_id, mux).await;
+    expiry.abort();
+}
 
-    tracing::info!(%mux, %peer_id, "subscriber attached");
+/// Attach to the registry, or close the socket with the code the failure calls for.
+async fn attach_or_close(
+    state: &AppState,
+    mux: &str,
+    peer_id: &str,
+    subscriber: Subscriber,
+    socket: &mut WebSocket,
+) -> Option<crate::mux::MuxHandle> {
+    let (code, reason) = match state.registry.attach(mux, subscriber).await {
+        Ok(h) => return Some(h),
+        Err(RegistryError::PeerIdInUse) => {
+            tracing::warn!(%mux, %peer_id, "peer_id collision");
+            (
+                CLOSE_CODE_PEER_CONFLICT,
+                "peer_id already attached to this mux",
+            )
+        }
+        Err(RegistryError::AgentCmdMissing) => {
+            tracing::error!("attach refused: --agent-cmd not configured");
+            (CLOSE_CODE_INTERNAL, "server has no --agent-cmd configured")
+        }
+        Err(RegistryError::AgentSpawn(err)) => {
+            tracing::error!(error = %err, "agent spawn failed");
+            (CLOSE_CODE_INTERNAL, "agent spawn failed")
+        }
+        Err(RegistryError::ActorUnreachable) => {
+            tracing::error!("mux actor unreachable mid-attach");
+            (CLOSE_CODE_INTERNAL, "mux unreachable")
+        }
+        Err(RegistryError::UnknownMux) => (CLOSE_CODE_BAD_QUERY, "unknown mux id"),
+        Err(RegistryError::NotReady | RegistryError::AlreadyLaunched) => {
+            (CLOSE_CODE_TRY_AGAIN, "session not running")
+        }
+    };
+    close_with(socket, code, reason).await;
+    None
+}
 
+async fn run_connection(
+    handle: crate::mux::MuxHandle,
+    socket: WebSocket,
+    outbound_rx: mpsc::UnboundedReceiver<OutMsg>,
+    peer_id: String,
+    mux: String,
+) {
     let (ws_sink, ws_stream) = socket.split();
     let in_mux_tx = handle.tx.clone();
     let in_peer_id = peer_id.clone();

@@ -29,8 +29,9 @@ part of Spotter (see [CHANGELOG.md](CHANGELOG.md)).
 
 See [SPEC.md](SPEC.md) for the rules and their status. In short:
 
-- **Authenticated joins.** Who a client is comes from a verified join, never from
-  what the client says about itself.
+- **Authenticated joins** (built, SPT-4). Who a client is comes from a verified join,
+  never from what the client says about itself, and what it may send is a table by
+  author and mode, deny by default.
 - **Attribution by transport.** The runner, a person and a local process each arrive
   on their own transport, and the journal records which.
 - **Masking before fan-out.** Secret values and patterns are masked as one stream
@@ -58,9 +59,10 @@ for named agents and the core's exact behaviour are in the [crate
 README](crates/acp-spotter/README.md). A copyable configuration is at
 [`docs/examples/agents.toml`](docs/examples/agents.toml).
 
-> **Not for an untrusted network yet.** Like acp-mux, this version authenticates no
-> client: anyone who reaches the port can drive the agent, which runs code. Bind it
-> to `127.0.0.1` until authenticated joins land.
+> **Spawn mode authenticates no client.** Run as above, like acp-mux, anyone who
+> reaches the port can drive the agent, which runs code: bind it to `127.0.0.1`.
+> Launcher mode (`acp-spotter serve --config`) requires a signed join of every
+> person; see the [crate README](crates/acp-spotter/README.md#launcher-mode-spotter-spt-3).
 
 ## Tests
 

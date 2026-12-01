@@ -1,7 +1,11 @@
 //! Per-attached-client state.
 
+use std::sync::Arc;
+
 use bytes::Bytes;
 use tokio::sync::mpsc;
+
+use crate::authority::Authority;
 
 /// Per-subscriber outbound message. `Frame` is a JSON-RPC text payload
 /// (forwarded as WS Text); `Close` instructs the WS-out task to send a
@@ -39,6 +43,9 @@ pub struct Subscriber {
     /// this when `session/attach.result.history` is their bootstrap source.
     pub suppress_legacy_replay: bool,
     pub outbound: mpsc::UnboundedSender<OutMsg>,
+    /// What this client may send, in launcher mode ([SPT-4](../../../tickets/SPT-4.md); SPEC
+    /// R-SPT-32). `None` keeps acp-mux's behaviour: spawn mode, and the server's own launch client.
+    pub authority: Option<Arc<Authority>>,
 }
 
 impl Subscriber {
@@ -55,6 +62,12 @@ impl Subscriber {
             role,
             suppress_legacy_replay,
             outbound,
+            authority: None,
         }
+    }
+
+    pub fn with_authority(mut self, authority: Arc<Authority>) -> Self {
+        self.authority = Some(authority);
+        self
     }
 }

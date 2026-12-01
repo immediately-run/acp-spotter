@@ -176,6 +176,9 @@ impl LauncherConfig {
                 return Err(refuse("agent_uid is also an operator uid"));
             }
         }
+        for (kid, key) in &self.join_keys {
+            crate::join::decode_key(key).map_err(|e| refuse(format!("join key {kid:?}: {e}")))?;
+        }
         let literals = &self.masking.literals;
         if literals.len() > MASK_LITERALS_MAX {
             return Err(refuse(format!(

@@ -1,9 +1,11 @@
 pub mod agent;
 pub mod agent_config;
 pub mod attach;
+pub mod authority;
 pub mod cli;
 pub mod config;
 pub mod extension;
+pub mod join;
 pub mod jsonrpc;
 pub mod launch;
 pub mod launcher;

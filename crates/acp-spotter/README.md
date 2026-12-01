@@ -392,7 +392,22 @@ acp-spotter launch --socket /run/acp-spotter/local.sock --prompt-file brief.md -
 ```
 
 `launch` prints the first prompt's message text and exits with its status; its
-keeper stays the agent's parent. In launcher mode the HTTP surface is exactly
+keeper stays the agent's parent.
+
+People join over the WebSocket with a signed join as their first frame
+(SPEC.md R-SPT-9, built by SPT-4; the format is in
+[docs/protocol.md](../../docs/protocol.md#people-joins-on-the-websocket)); the
+configuration names the issuer's Ed25519 public keys:
+
+```toml
+[join_keys]
+baton-2026 = "<base64url Ed25519 public key>"
+```
+
+A `view` person reads everything and sends nothing to the agent; a `steer`
+person may prompt, cancel, answer permission requests and set the modes and
+options the configuration lists (`steer_modes`, `steer_config_options`). The
+whole table is SPEC.md R-SPT-32. In launcher mode the HTTP surface is exactly
 `/acp` and `/healthz`, the only mux id served is the configured one, and
 clients that attach before the launch are closed with 1013 (try again).
 Spotter's own messages are in [docs/protocol.md](../../docs/protocol.md).

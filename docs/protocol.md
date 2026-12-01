@@ -84,6 +84,37 @@ prompt, if any.
 A launch that has not bound both streams within 5 seconds is void: the server writes
 `_spotter/failed` on its control connection.
 
+## People: joins on the WebSocket
+
+SPEC R-SPT-9; built by [SPT-4](../tickets/SPT-4.md). In launcher mode a client opens
+`GET /acp?mux=<mux id>` and sends, as its first frame, within 5 seconds and at most 8 KiB:
+
+```json
+{"_spotter/join": "<compact JWS>"}
+```
+
+The JWS header is `{"alg": "EdDSA", "kid": "<key id>"}`; the key is the configuration's
+`join_keys[kid]`, an Ed25519 public key in base64url. A header carrying `jwk`, `jku`, `x5u`, `x5c`
+or `crit` is refused. The claims:
+
+| Claim | Meaning |
+|---|---|
+| `sub` | the person (at most 256 bytes) |
+| `mux` | the configuration's `mux_id` |
+| `aud` | the configuration's `nonce`: a join is good for one run only |
+| `mode` | `view` or `steer` (`view_only` in the configuration makes every person `view`) |
+| `iat`, `exp` | Unix seconds; `exp` after now, at most 15 minutes after `iat`; `iat` at most 60 s ahead |
+| `jti` | used once per run |
+
+Nothing reaches the connection, and the roster does not change, until the join verifies. A
+refused or late join closes the connection with 4401, a join in the URL (`?join=`, `?token=`)
+likewise, and the connection closes with 4408 at the join's `exp`. The person's label is the
+server's, `<sub>#<n>`; the query's `peer_id`, `peer_name` and `role` are ignored. What each mode
+may send is SPEC R-SPT-32's table; a refused request is answered `-33001` (not permitted) or
+`-33004` (not in scope yet: `session/load`, `session/resume`).
+
+`acp_spotter::join::sign` signs a join, for an embedding written in Rust.
+
 ## `acp-spotter launch`
 
 ```sh
