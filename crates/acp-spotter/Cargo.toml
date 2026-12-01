@@ -1,0 +1,37 @@
+[package]
+name = "acp-spotter"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.87"
+description = "Spotter: share one live Agent Client Protocol (ACP) session with several people and clients. A fork of acp-mux."
+license = "MIT"
+repository = "https://github.com/immediately-run/acp-spotter"
+homepage = "https://github.com/immediately-run/acp-spotter"
+readme = "README.md"
+keywords = ["acp", "agent", "multiplexer", "websocket", "proxy"]
+categories = ["command-line-utilities", "web-programming::websocket"]
+
+[lib]
+name = "acp_spotter"
+path = "src/lib.rs"
+
+[[bin]]
+name = "acp-spotter"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.102"
+axum = { version = "0.8.9", features = ["ws", "macros"] }
+bytes = "1.11.1"
+clap = { version = "4.6.1", features = ["derive"] }
+futures = "0.3.32"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.149"
+thiserror = "2.0.18"
+toml = "0.8.19"
+tokio = { version = "1.52.3", features = ["full"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
+
+[dev-dependencies]
+tokio-tungstenite = "0.29.0"

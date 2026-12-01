@@ -1,0 +1,47 @@
+---
+id: SPT-4
+title: "SPT-4 — Who a client is: the operator socket, joins on the WebSocket, view and steer, the author by transport"
+status: available
+depends_on: [SPT-2, SPT-3]
+description: "Authenticate every client: the operator socket by peer uid, the WebSocket by a signed join sent as the first frame, the local socket by uid; record each input's author from its transport; refuse a view client's inputs and every person's input on a view-only mux id."
+---
+
+**Brief:** the owner, 2026-12-01 (in a Claude Code session): "I'd fork acp-mux as spotter ( with proper attribution, of course), add what we need, and release it. Under the same MIT license." and "Public is fine. acp-spotter Is a good name for disambiguating".
+
+**Spec:** SPEC R-SPT-7, R-SPT-8, R-SPT-9, R-SPT-10.
+
+**Depends on:** SPT-2, SPT-3.
+
+### Why
+
+acp-mux authenticates nobody: `peer_id` is whatever the client says, and anyone who reaches the port drives the agent. Every attribution and view-only promise in SPEC §12 rests on this ticket.
+
+### What to build
+
+1. **The operator socket**: mode 0600, uid 0 or the configured operator uid, author `operator`.
+2. **Joins**: verify an EdDSA compact JWS against the configured public keys (`sub`, `mux`, `mode`, `exp` at most 15 minutes after `iat`, `jti` never seen twice), sent as the first WebSocket frame within 5 seconds; a join in the URL refused; a failed join closes the connection with no ACP answer. `peer_id` becomes a label.
+3. **Authors by transport**: every input's author from its connection; authors in `_meta` and agent-emitted `user_message_chunk`s dropped; the author echoed to other clients in `_meta.spotter.author`.
+4. **View and steer**: R-SPT-10, including `view-only` and the configured permission default.
+
+### Trust
+
+- **A join** is the only thing that names a person; it is verified locally, never by calling its issuer.
+- **Keys**: the configuration holds public keys only.
+
+### Invariants
+
+- No input reaches the agent from a connection that did not authenticate.
+- A view client and a view-only mux id send nothing to the agent.
+
+### Tests
+
+Joins: valid, expired, wrong mux, replayed `jti`, bad signature, sent late, sent in the URL. Each mode's allowed and refused methods. A forged `_meta` author dropped. An operator socket refusing a wrong uid.
+
+### Exit criteria
+
+- [ ] The tests pass; clippy and fmt clean.
+- [ ] The README's *Not for an untrusted network yet* warning replaced by how to configure joins; R-SPT-7 to 10 marked built.
+
+## Status
+
+_filed 2026-12-01._
