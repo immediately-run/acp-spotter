@@ -128,7 +128,7 @@ to run; it makes a session safe to share, as far as §12 says.
   the configured one, and a request naming another is closed before anything is allocated
   (`built`, SPT-3, as are both Unix sockets and their uid checks; the WebSocket's joins, SPT-4).
   The operator socket as an ACP client connection is not built (SPT-16).
-- **R-SPT-8 (the author is the transport's).** `partly` (SPT-4: authors from the transport, `_meta.spotter` stripped both ways, server-made labels; the echo and `_spotter/input` are SPT-7's) An input's author is the author class and
+- **R-SPT-8 (the author is the transport's).** `built` (SPT-4: authors from the transport, `_meta.spotter` stripped both ways, server-made labels; SPT-7: the echo and `_spotter/input`) An input's author is the author class and
   identity of the connection it arrived on. The server strips every `_meta.spotter` key, at every
   depth, from everything clients and the agent send, and adds its own. Prompts reach the agent
   without their author. Under ACP v1 the server echoes each prompt, when it is sent to the agent,
@@ -216,10 +216,10 @@ to run; it makes a session safe to share, as far as §12 says.
   `_meta`, `mcpServers` and `cwd` are dropped. Agent requests are offered to: `person` `steer`
   and `operator` clients (a `session/request_permission`); nobody on a `view-only` mux id
   (R-SPT-10). A `view` client receives every update, echo, `_spotter/input` and resolution.
-- **R-SPT-13 (prompts, under ACP v1).** `planned` One prompt is sent to the agent at a time. A
+- **R-SPT-13 (prompts, under ACP v1).** `built` (SPT-7) One prompt is sent to the agent at a time. A
   prompt sent while another is in flight waits in arrival order; its author gets
-  `_spotter/queued` with its place. At most 8 prompts wait per author and 32 per session; past
-  that a prompt is refused. `session/cancel` cancels the prompt in flight only; a waiting prompt
+  `_spotter/queued` (`{"id": <its request id>, "place": n}`) with its place. At most 8 prompts
+  wait per author and 32 per session; past that a prompt is refused `-32001`. `session/cancel` cancels the prompt in flight only; a waiting prompt
   is withdrawn by its author with `$/cancel_request` (answered `-32800`). An author's waiting
   prompts are dropped when its connection closes, and all are dropped at `drain`. The echo
   (R-SPT-8) goes out when a prompt is sent to the agent, not when it arrives. An agent that
@@ -227,7 +227,7 @@ to run; it makes a session safe to share, as far as §12 says.
 
 ## 6. Masking
 
-- **R-SPT-14 (masking before anything leaves).** `partly` (SPT-5: everything the agent sends is masked before fan-out and replay; the journal's `note` per match, and masking inputs in the journal and echoes, wait for SPT-6 and SPT-7)
+- **R-SPT-14 (masking before anything leaves).** `partly` (SPT-5: everything the agent sends is masked before fan-out and replay; SPT-6: inputs masked in the journal; SPT-7: echoes and `_spotter/input` masked; a journal `note` per match is not built)
   - **The list** comes from the configuration (the embedding knows the environment it gave the
     agent: BATON_SPEC R-BTN-144 classes 1 to 7, `PGPASSWORD` and `mask_env` included, and the
     harness's credential file's values) plus the leg launch's environment entries whose names end
@@ -336,7 +336,7 @@ to run; it makes a session safe to share, as far as §12 says.
 
 ## 9. Lifecycle
 
-- **R-SPT-23 (drain).** `built` (SPT-9; dropping waiting prompts comes with SPT-7's queue) `acp-spotter drain [--within <s>]`, a client of the operator
+- **R-SPT-23 (drain).** `built` (SPT-9, SPT-7) `acp-spotter drain [--within <s>]`, a client of the operator
   socket, sends `_spotter/drain`: the server refuses new input, answers pending permission requests
   `cancelled`, cancels the prompt in flight, drops waiting prompts, closes the agent's stdin, asks
   the keeper to stop the agent, writes `spotter.end` within the bound (default 5 seconds), releases

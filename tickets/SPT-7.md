@@ -1,9 +1,10 @@
 ---
 id: SPT-7
 title: "SPT-7 — Prompts: one in flight, the rest queued, each echoed to the other clients with its author"
-status: available
+status: done
 depends_on: [SPT-4, SPT-6]
 description: Under ACP v1, hold a prompt sent while another is in flight and send it when that one settles, in arrival order, telling its author it is queued; echo every prompt to the session's other clients as a user_message_chunk naming its author; ignore clients' mcpServers and cwd.
+updated: 2026-12-01
 ---
 
 **Brief:** the owner, 2026-12-01 (in a Claude Code session): "I'd fork acp-mux as spotter ( with proper attribution, of course), add what we need, and release it. Under the same MIT license." and "Public is fine. acp-spotter Is a good name for disambiguating".
@@ -35,8 +36,10 @@ Two clients prompting at once; a cancel while one is queued; the echo's author.
 
 ### Exit criteria
 
-- [ ] The tests pass; clippy and fmt clean; R-SPT-13 marked built.
+- [x] The tests pass; clippy and fmt clean; R-SPT-13 marked built.
 
 ## Status
 
 _filed 2026-12-01._
+
+_2026-12-01: done._

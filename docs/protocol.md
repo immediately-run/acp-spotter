@@ -137,3 +137,19 @@ text and exits with SPEC R-SPT-6's status: a plain tool's own exit code; else 0 
 or a failed launch, and 2 when the server refused the launch. It leaves its keeper running as the
 agent's parent, with stdin, stdout and stderr on `/dev/null`, so a caller capturing its output
 does not wait for the agent.
+
+## Prompts and inputs, to clients
+
+SPEC R-SPT-8 and R-SPT-13; built by [SPT-7](../tickets/SPT-7.md). Under ACP v1 one prompt is sent
+to the agent at a time.
+
+| Message | To | When |
+|---|---|---|
+| `_spotter/queued` `{"id": <request id>, "place": n}` | the prompt's author | a prompt arrives while another is in flight; it waits in arrival order |
+| `session/update` `user_message_chunk` with `_meta.spotter.author` | every other client | a prompt is sent to the agent: one per content block, masked |
+| `_spotter/input` `{"author": …, "method": …, …}` | every client | a `session/cancel` (`params`), a `session/set_mode`, `set_model` or `set_config_option` (`params`), or the first answer to a permission request (`id`, `result`), masked |
+
+`author` is the journal's `by`: `{"class", "sub", "conn"}`. At most 8 prompts wait per author and
+32 per session; past that a prompt is refused `-32001`. Its author withdraws a waiting prompt with
+`$/cancel_request` `{"requestId": <its id>}`, answered `-32800`; an author's waiting prompts are
+dropped when its connection closes, and every waiting prompt is refused `-33001` at `drain`.

@@ -40,6 +40,15 @@ const WS_CLOSE_AGENT_DEAD: u16 = 1011;
 /// The server is going away: the session was drained.
 const WS_CLOSE_DRAINED: u16 = 1001;
 const CANCEL_REQUEST_METHOD: &str = "$/cancel_request";
+/// Prompts that may wait behind the one in flight, per author and per session (SPEC R-SPT-13).
+const QUEUE_PER_AUTHOR: usize = 8;
+const QUEUE_PER_SESSION: usize = 32;
+const ERR_NOT_PERMITTED_DRAIN: i64 = crate::wire::ERR_NOT_PERMITTED;
+/// What a queued prompt's author is told, and what announces an input to the others (R-SPT-8).
+const QUEUED_METHOD: &str = "_spotter/queued";
+const INPUT_METHOD: &str = "_spotter/input";
+/// JSON-RPC's request-cancelled code, for a waiting prompt its author withdraws.
+const REQUEST_CANCELLED: i64 = -32800;
 
 pub enum MuxMsg {
     Attach {
@@ -189,6 +198,8 @@ pub struct MuxCore {
     pub(crate) self_tx: mpsc::Sender<MuxMsg>,
     /// Set by `drain`: no client's input is taken any more (SPEC R-SPT-23).
     draining: bool,
+    /// Prompts waiting behind the one in flight, in arrival order (SPEC R-SPT-13).
+    queue: VecDeque<(String, IncomingRequest)>,
 }
 
 struct Mux {
@@ -229,6 +240,7 @@ impl MuxCore {
             agent_pending: HashMap::new(),
             pending_permissions: Vec::new(),
             draining: false,
+            queue: VecDeque::new(),
             agent_outbox: Vec::new(),
             self_tx,
         }
@@ -300,6 +312,8 @@ impl MuxCore {
     fn detach(&mut self, ext: &mut dyn MuxExtension, peer_id: &str) {
         let by = self.by_for(Some(peer_id));
         if self.subscribers.remove(peer_id).is_some() {
+            // An author's waiting prompts go with its connection (SPEC R-SPT-13).
+            self.queue.retain(|(author, _)| author != peer_id);
             self.journal(kind::CONN_CLOSE, None, by.as_ref(), json!({}), true);
             tracing::info!(mux = %self.mux_id, %peer_id, "subscriber detached");
             ext.on_subscriber_detached(&mut MuxCtx::new(self), peer_id);
@@ -443,6 +457,13 @@ impl MuxCore {
                     ext.on_subscriber_notification(&mut MuxCtx::new(self), peer_id, &notif);
                 if matches!(disposition, NotifyDisposition::Passthrough) {
                     self.send_to_agent(bytes, Some(peer_id));
+                    if notif.method == "session/cancel" {
+                        self.announce_input(
+                            peer_id,
+                            "session/cancel",
+                            json!({"params": notif.params}),
+                        );
+                    }
                 }
             }
         }
@@ -460,6 +481,21 @@ impl MuxCore {
                 return None;
             }
         };
+        // A waiting prompt is withdrawn by its author (SPEC R-SPT-13).
+        if let Some(at) = self
+            .queue
+            .iter()
+            .position(|(author, req)| author == peer_id && req.id == original_id)
+        {
+            let (_, req) = self.queue.remove(at).expect("found above");
+            self.send_error_response(
+                peer_id,
+                req.id,
+                REQUEST_CANCELLED,
+                "withdrawn while waiting",
+            );
+            return None;
+        }
         let Some(mux_id) = self.find_pending_mux_id(peer_id, &original_id) else {
             tracing::debug!(
                 mux = %self.mux_id,
@@ -510,6 +546,11 @@ impl MuxCore {
                     by.as_ref(),
                     json!({"id": resp.id, "result": resp.result}),
                     false,
+                );
+                self.announce_input(
+                    peer_id,
+                    "session/request_permission",
+                    json!({"id": resp.id, "result": resp.result}),
                 );
                 self.send_to_agent(bytes, Some(peer_id));
             }
@@ -569,11 +610,37 @@ impl MuxCore {
             Disposition::Forward => {}
         }
 
+        // One prompt in flight; the rest wait in arrival order (SPEC R-SPT-13).
         if req.method == "session/prompt" && self.prompt_in_flight.is_some() {
-            self.send_error_response(peer_id, req.id, SESSION_BUSY_ERROR_CODE, "session busy");
+            let mine = self.queue.iter().filter(|(a, _)| a == peer_id).count();
+            if mine >= QUEUE_PER_AUTHOR || self.queue.len() >= QUEUE_PER_SESSION {
+                self.send_error_response(
+                    peer_id,
+                    req.id,
+                    SESSION_BUSY_ERROR_CODE,
+                    "too many prompts are waiting",
+                );
+                return;
+            }
+            let place = self.queue.len() + 1;
+            let note = json!({"jsonrpc": "2.0", "method": QUEUED_METHOD,
+                "params": {"id": req.id, "place": place}});
+            self.send_to(peer_id, Bytes::from(note.to_string()));
+            self.queue.push_back((peer_id.to_string(), req));
             return;
         }
+        self.forward_request(ext, peer_id, req);
+    }
 
+    /// Send a client's request on to the agent, its id rewritten (acp-mux's routing). A prompt is
+    /// echoed to the other clients as it goes (SPEC R-SPT-8); a mode or configuration change is
+    /// announced to them.
+    fn forward_request(
+        &mut self,
+        ext: &mut dyn MuxExtension,
+        peer_id: &str,
+        mut req: IncomingRequest,
+    ) {
         if req.method == "initialize" {
             sanitize_initialize_client_capabilities(&mut req);
         }
@@ -606,7 +673,88 @@ impl MuxCore {
             self.prompt_in_flight = Some(mux_id);
         }
         self.send_to_agent(bytes, Some(peer_id));
+        if is_prompt {
+            self.echo_prompt(peer_id, req.params.as_ref());
+        } else if matches!(
+            req.method.as_str(),
+            "session/set_mode" | "session/set_model" | "session/set_config_option"
+        ) {
+            self.announce_input(peer_id, &req.method, json!({"params": req.params}));
+        }
         ext.on_request_forwarded(&mut MuxCtx::new(self), peer_id, mux_id, &req);
+    }
+
+    /// The author of an input, as clients see it: the journal's `by` (SPEC R-SPT-8).
+    fn author_of(&self, peer_id: &str) -> Value {
+        self.by_for(Some(peer_id))
+            .map_or(Value::Null, |b| b.to_value())
+    }
+
+    /// Send `frame` to every client but `except`.
+    fn send_to_others(&self, except: &str, frame: &Value) {
+        let bytes = Bytes::from(frame.to_string());
+        for (peer, sub) in &self.subscribers {
+            if peer != except {
+                let _ = sub.outbound.send(OutMsg::Frame(bytes.clone()));
+            }
+        }
+    }
+
+    /// The echo of a prompt sent to the agent (SPEC R-SPT-8): each of its content blocks, masked,
+    /// as a `user_message_chunk` naming its author, to every other client. An agent never
+    /// echoes the prompts it receives, so without it the others would not see what was asked.
+    fn echo_prompt(&mut self, peer_id: &str, params: Option<&Value>) {
+        let Some(params) = params else { return };
+        let Some(session) = params.get("sessionId").cloned() else {
+            return;
+        };
+        let author = self.author_of(peer_id);
+        let blocks = params
+            .get("prompt")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for mut block in blocks {
+            let mut count = 0;
+            self.masker.list().mask_value(&mut block, &mut count);
+            let echo = json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": session,
+                "update": {"sessionUpdate": "user_message_chunk", "content": block,
+                    "_meta": {"spotter": {"author": author}}}}});
+            self.send_to_others(peer_id, &echo);
+        }
+    }
+
+    /// Announce an input other than a prompt to every client, with its author (SPEC
+    /// R-SPT-8): a cancel, a mode or configuration change, a permission answer. Masked.
+    fn announce_input(&self, peer_id: &str, method: &str, mut detail: Value) {
+        let mut count = 0;
+        self.masker.list().mask_value(&mut detail, &mut count);
+        let mut params = json!({"author": self.author_of(peer_id), "method": method});
+        if let (Some(p), Some(d)) = (params.as_object_mut(), detail.as_object()) {
+            for (k, v) in d {
+                p.insert(k.clone(), v.clone());
+            }
+        }
+        // To every client, its author included (SPEC R-SPT-8).
+        self.send_to_others(
+            "",
+            &json!({"jsonrpc": "2.0", "method": INPUT_METHOD, "params": params}),
+        );
+    }
+
+    /// Send the next waiting prompt, once the one in flight has settled (SPEC R-SPT-13).
+    fn send_next_prompt(&mut self, ext: &mut dyn MuxExtension) {
+        if self.prompt_in_flight.is_some() || self.draining {
+            return;
+        }
+        while let Some((author, req)) = self.queue.pop_front() {
+            if !self.subscribers.contains_key(&author) {
+                continue;
+            }
+            self.forward_request(ext, &author, req);
+            return;
+        }
     }
 
     /// Every line the agent writes passes this gate before anything reaches a client or the
@@ -731,6 +879,14 @@ impl MuxCore {
     /// prompt settles or the deadline passes.
     fn begin_drain(&mut self) {
         self.draining = true;
+        for (author, req) in std::mem::take(&mut self.queue) {
+            self.send_error_response(
+                &author,
+                req.id,
+                ERR_NOT_PERMITTED_DRAIN,
+                "the session is draining",
+            );
+        }
         self.journal(kind::NOTE, None, None, json!({"note": "draining"}), true);
         for (id, _) in std::mem::take(&mut self.pending_permissions) {
             if let Some(state) = self.agent_pending.get_mut(&id) {
@@ -886,6 +1042,7 @@ impl MuxCore {
                 self.send_to(&pending.peer_id, Bytes::from(bytes));
             }
         }
+        self.send_next_prompt(ext);
     }
 
     fn apply_successful_handshake(
@@ -2000,7 +2157,7 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_prompt_is_rejected_locally() {
+    fn a_prompt_sent_during_another_waits_its_turn() {
         let (mut inner, mut ext) = test_core();
         let (sub1, _rx1) = test_subscriber("p1");
         let (sub2, mut rx2) = test_subscriber("p2");
@@ -2022,10 +2179,83 @@ mod tests {
             br#"{"jsonrpc":"2.0","id":11,"method":"session/prompt","params":{"sessionId":"s1","prompt":[{"type":"text","text":"again"}]}}"#
                 .to_vec(),
         );
-        assert!(inner.agent_outbox.is_empty());
+        assert!(inner.agent_outbox.is_empty(), "the second prompt waits");
 
-        let response = recv_json(&mut rx2);
-        assert_eq!(response["id"], 11);
-        assert_eq!(response["error"]["code"], SESSION_BUSY_ERROR_CODE);
+        // p2 saw p1's prompt echoed with its author, then hears its own waits.
+        let echo = recv_json(&mut rx2);
+        assert_eq!(
+            echo["params"]["update"]["sessionUpdate"],
+            "user_message_chunk"
+        );
+        assert_eq!(echo["params"]["update"]["content"]["text"], "hi");
+        assert_eq!(
+            echo["params"]["update"]["_meta"]["spotter"]["author"]["conn"],
+            "p1"
+        );
+        let queued = recv_json(&mut rx2);
+        assert_eq!(queued["method"], QUEUED_METHOD);
+        assert_eq!(queued["params"], json!({"id": 11, "place": 1}));
+
+        // When p1's prompt settles, p2's goes, and p1 sees it echoed.
+        inner.handle_agent_line(
+            &mut *ext,
+            br#"{"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn"}}"#.to_vec(),
+        );
+        assert_eq!(inner.agent_outbox.len(), 1, "the waiting prompt is sent");
+        let sent: Value = serde_json::from_slice(&inner.agent_outbox[0]).unwrap();
+        assert_eq!(sent["params"]["prompt"][0]["text"], "again");
+    }
+
+    #[test]
+    fn a_waiting_prompt_is_withdrawn_by_its_author_and_dropped_with_its_connection() {
+        let (mut inner, mut ext) = test_core();
+        let (sub1, _rx1) = test_subscriber("p1");
+        let (sub2, mut rx2) = test_subscriber("p2");
+        let (sub3, _rx3) = test_subscriber("p3");
+        inner.attach(&mut *ext, sub1).unwrap();
+        inner.attach(&mut *ext, sub2).unwrap();
+        inner.attach(&mut *ext, sub3).unwrap();
+        let prompt = |id: u64, text: &str| {
+            format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"session/prompt","params":{{"sessionId":"s1","prompt":[{{"type":"text","text":"{text}"}}]}}}}"#)
+                .into_bytes()
+        };
+        inner.handle_inbound(&mut *ext, "p1", prompt(1, "first"));
+        inner.handle_inbound(&mut *ext, "p2", prompt(2, "second"));
+        inner.handle_inbound(&mut *ext, "p3", prompt(3, "third"));
+        assert_eq!(inner.queue.len(), 2);
+        while rx2.try_recv().is_ok() {}
+        inner.handle_inbound(
+            &mut *ext,
+            "p2",
+            br#"{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":2}}"#.to_vec(),
+        );
+        let answer = recv_json(&mut rx2);
+        assert_eq!(answer["id"], 2);
+        assert_eq!(answer["error"]["code"], REQUEST_CANCELLED);
+        inner.detach(&mut *ext, "p3");
+        assert!(inner.queue.is_empty());
+    }
+
+    #[test]
+    fn the_queue_is_bounded_per_author() {
+        let (mut inner, mut ext) = test_core();
+        let (sub, mut rx) = test_subscriber("p1");
+        inner.attach(&mut *ext, sub).unwrap();
+        for id in 1..=(QUEUE_PER_AUTHOR as u64 + 2) {
+            inner.handle_inbound(
+                &mut *ext,
+                "p1",
+                format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"session/prompt","params":{{"sessionId":"s1","prompt":[]}}}}"#).into_bytes(),
+            );
+        }
+        assert_eq!(inner.queue.len(), QUEUE_PER_AUTHOR);
+        let mut refused = 0;
+        while let Ok(OutMsg::Frame(b)) = rx.try_recv() {
+            let v: Value = serde_json::from_slice(&b).unwrap();
+            if v["error"]["code"] == SESSION_BUSY_ERROR_CODE {
+                refused += 1;
+            }
+        }
+        assert_eq!(refused, 1);
     }
 }
