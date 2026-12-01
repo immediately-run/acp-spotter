@@ -2,6 +2,7 @@
 id: SPT-12
 title: "SPT-12 — The agent's output is an allowlist: strict JSON-RPC, and nothing else reaches a client"
 status: done
+prs: [https://github.com/immediately-run/acp-spotter/pull/3]
 depends_on: [SPT-2]
 description: Forward from the agent only strict JSON-RPC 2.0 messages of the allowed kinds (session/update for the session, session/request_permission, responses to the server's requests, configured _-notifications); journal everything else as a masked note and never send or replay it; answer other agent requests -32601.
 assignee: Claude
