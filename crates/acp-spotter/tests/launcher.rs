@@ -54,7 +54,7 @@ impl Server {
             .port();
         let uid = nix::unistd::geteuid().as_raw();
         let config = format!(
-            "mode = \"launcher\"\nmux_id = \"leg-1\"\nnonce = \"{}\"\nissued_at = 1764583200\nboundary = false\nagent_uid = {uid}\nruntime_dir = \"{}\"\njournal_dir = \"{}\"\nlisten = \"127.0.0.1:{port}\"\n[join_keys]\nk1 = \"{}\"\n",
+            "mode = \"launcher\"\nmux_id = \"leg-1\"\nnonce = \"{}\"\nissued_at = 1764583200\nboundary = false\nagent_uid = {uid}\nruntime_dir = \"{}\"\njournal_dir = \"{}\"\nlisten = \"127.0.0.1:{port}\"\n[join_keys]\nk1 = \"{}\"\n[masking]\nliterals = [\"configured-literal-0001\"]\n",
             "ab".repeat(32),
             dir.join("run").display(),
             dir.join("journal").display(),
@@ -546,4 +546,45 @@ async fn a_view_person_is_refused_where_a_steer_person_prompts() {
     // A shared session's history is never replayed by forwarding session/load.
     send(&mut steer, json!({"jsonrpc": "2.0", "id": 3, "method": "session/load", "params": {"sessionId": "sess-mock", "cwd": "/", "mcpServers": []}})).await;
     assert_eq!(answer_to(&mut steer, 3).await["error"]["code"], -33004);
+}
+
+#[test]
+fn what_the_agent_says_is_masked_before_it_leaves() {
+    let server = Server::start("mask");
+    server.open_launch_window();
+    // A secret-named variable in the launch's own environment: its value joins the masking list.
+    let out = run(server.launch(
+        Some("echo it"),
+        &[
+            ("DEPLOY_TOKEN", "value-of-the-deploy-token"),
+            ("MOCK_ACP_ECHO_ENV", "DEPLOY_TOKEN"),
+        ],
+    ));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "***");
+}
+
+#[test]
+fn a_configured_literal_is_masked_whatever_variable_holds_it() {
+    let server = Server::start("maskcfg");
+    server.open_launch_window();
+    let out = run(server.launch(
+        Some("echo it"),
+        &[
+            ("ORDINARY_NAME", "before configured-literal-0001 after"),
+            ("MOCK_ACP_ECHO_ENV", "ORDINARY_NAME"),
+        ],
+    ));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "before *** after");
 }

@@ -9,6 +9,7 @@ pub mod join;
 pub mod jsonrpc;
 pub mod launch;
 pub mod launcher;
+pub mod mask;
 pub mod mux;
 pub mod replay_store;
 pub mod server;

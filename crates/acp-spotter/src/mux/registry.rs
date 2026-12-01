@@ -13,6 +13,7 @@ use crate::agent::process::AgentProcess;
 use crate::cli::{ClientToolPolicy, ReplayTurns};
 use crate::extension::{MuxExtension, NoopExtension};
 use crate::jsonrpc::{Id, Incoming, JsonRpcError, ParseError};
+use crate::mask::MaskList;
 use crate::mux::actor::{
     AttachError, MuxHandle, MuxMsg, MuxOptions, MuxSnapshot, spawn_mux_with_extension,
 };
@@ -94,6 +95,9 @@ pub struct MuxRegistry {
     /// Launcher mode's one mux id ([SPT-3](../../../../tickets/SPT-3.md); SPEC R-SPT-31): no
     /// other id is served, nothing is spawned on attach, and clients wait for the launch.
     launcher_mux: Option<String>,
+    /// What is masked (SPEC R-SPT-14): empty in spawn mode, acp-mux's behaviour; launcher mode's
+    /// is set when the agent is launched ([SPT-5](../../../../tickets/SPT-5.md)).
+    mask: Arc<MaskList>,
 }
 
 /// Launcher mode keeps the session for as long as its agent runs (SPEC R-SPT-24): no idle TTL.
@@ -154,6 +158,7 @@ impl MuxRegistry {
             replay_store,
             extension_factory: Arc::new(extension_factory),
             launcher_mux: None,
+            mask: Arc::new(MaskList::default()),
             muxes: Mutex::new(HashMap::new()),
         })
     }
@@ -194,6 +199,7 @@ impl MuxRegistry {
             extension_factory: Arc::new(|| Box::new(NoopExtension) as Box<dyn MuxExtension>),
             muxes: Mutex::new(HashMap::new()),
             launcher_mux: Some(mux_id),
+            mask: Arc::new(MaskList::default()),
         })
     }
 
@@ -208,6 +214,7 @@ impl MuxRegistry {
         agent: AgentProcess,
         subscriber: Subscriber,
         agent_cwd: String,
+        mask: Arc<MaskList>,
     ) -> Result<MuxHandle, RegistryError> {
         let Some(mux_id) = self.launcher_mux.clone() else {
             return Err(RegistryError::UnknownMux);
@@ -221,6 +228,7 @@ impl MuxRegistry {
             agent,
             mux_id.clone(),
             MuxOptions {
+                mask,
                 replay_policy: self.replay_policy,
                 mux_ttl: self.mux_ttl,
                 client_tool_policy: self.client_tool_policy,
@@ -304,6 +312,7 @@ impl MuxRegistry {
             agent,
             mux_id.to_string(),
             MuxOptions {
+                mask: Arc::clone(&self.mask),
                 replay_policy: self.replay_policy,
                 mux_ttl: self.mux_ttl,
                 client_tool_policy: self.client_tool_policy,

@@ -24,6 +24,7 @@ use crate::jsonrpc::{
     Id, Incoming, IncomingNotification, IncomingRequest, IncomingResponse, JsonRpcError,
     JsonRpcVersion,
 };
+use crate::mask::{MaskList, Masker};
 use crate::replay_store::{ReplayStore, RoomReplayStore};
 use crate::subscriber::{OutMsg, Subscriber};
 
@@ -105,6 +106,8 @@ impl MuxHandle {
 
 #[derive(Debug, Clone)]
 pub struct MuxOptions {
+    /// What is masked before anything leaves (SPEC R-SPT-14; [SPT-5](../../../../tickets/SPT-5.md)).
+    pub mask: Arc<MaskList>,
     pub replay_policy: ReplayTurns,
     pub mux_ttl: Duration,
     pub client_tool_policy: ClientToolPolicy,
@@ -164,6 +167,7 @@ pub struct MuxCore {
     pub(crate) replay_tag: u64,
     pub(crate) prompt_in_flight: Option<u64>,
     client_tool_policy: ClientToolPolicy,
+    masker: Masker,
     agent_pending: HashMap<Id, AgentReqState>,
     pub(crate) pending_permissions: Vec<(Id, Bytes)>,
     pub(crate) agent_outbox: Vec<Vec<u8>>,
@@ -203,6 +207,7 @@ impl MuxCore {
             replay_tag: 0,
             prompt_in_flight: None,
             client_tool_policy: options.client_tool_policy,
+            masker: Masker::new(Arc::clone(&options.mask)),
             agent_pending: HashMap::new(),
             pending_permissions: Vec::new(),
             agent_outbox: Vec::new(),
@@ -566,6 +571,14 @@ impl MuxCore {
                 return;
             }
         };
+        // Masking, before fan-out, replay and the journal (SPEC R-SPT-14): the masker may hold a
+        // chunk back, or release held text ahead of this message.
+        for frame in self.masker.process(frame) {
+            self.dispatch_agent_frame(ext, frame, line.len());
+        }
+    }
+
+    fn dispatch_agent_frame(&mut self, ext: &mut dyn MuxExtension, frame: Incoming, len: usize) {
         match frame {
             Incoming::Notification(notif) => {
                 if notif.method == CANCEL_REQUEST_METHOD {
@@ -578,7 +591,7 @@ impl MuxCore {
                         .and_then(|p| p.get("sessionId"))
                         .and_then(Value::as_str);
                     let Some(session) = session else {
-                        self.refuse_agent_line(line.len(), "session/update without a sessionId");
+                        self.refuse_agent_line(len, "session/update without a sessionId");
                         return;
                     };
                     // One session (SPEC R-SPT-31): an update naming another session is dropped,
@@ -588,19 +601,19 @@ impl MuxCore {
                         .as_deref()
                         .is_some_and(|canonical| canonical != session)
                     {
-                        self.refuse_agent_line(line.len(), "session/update for another session");
+                        self.refuse_agent_line(len, "session/update for another session");
                         return;
                     }
                     ext.on_agent_notification(&mut MuxCtx::new(self), &notif);
                     let bytes = reserialize(&Incoming::Notification(notif));
                     self.broadcast(bytes);
                 } else {
-                    self.refuse_agent_line(line.len(), "notification not on the allowlist");
+                    self.refuse_agent_line(len, "notification not on the allowlist");
                 }
             }
             Incoming::Request(req) => {
                 if matches!(req.id, Id::Null) {
-                    self.refuse_agent_line(line.len(), "request with a null id");
+                    self.refuse_agent_line(len, "request with a null id");
                     return;
                 }
                 self.handle_agent_request(ext, req);
@@ -608,6 +621,13 @@ impl MuxCore {
             Incoming::Response(resp) => {
                 self.route_agent_response(ext, resp);
             }
+        }
+    }
+
+    /// Release held stream text that is due (SPEC R-SPT-14).
+    pub(crate) fn release_masked(&mut self, ext: &mut dyn MuxExtension) {
+        for frame in self.masker.release_due(std::time::Instant::now()) {
+            self.dispatch_agent_frame(ext, frame, 0);
         }
     }
 
@@ -1135,7 +1155,18 @@ async fn run_mux(
             ttl_active = false;
         }
 
+        // Held stream text is released when due (SPEC R-SPT-14).
+        let release_at = mux.core.masker.next_deadline();
+        let release_sleep = sleep_until(release_at.map_or(parked_deadline, Instant::from_std));
+
         tokio::select! {
+            _ = release_sleep, if release_at.is_some() => {
+                mux.core.release_masked(&mut *mux.ext);
+                if let Err(err) = drain_agent_outbox(&mut mux.core, &mut agent).await {
+                    tracing::error!(mux = %mux.core.mux_id, error = %err, "agent stdin write failed");
+                    return;
+                }
+            }
             _ = &mut ttl_sleep, if ttl_active => {
                 tracing::info!(mux = %mux.core.mux_id, "mux ttl expired; shutting down");
                 break;
@@ -1395,6 +1426,7 @@ mod tests {
             MuxCore::new(
                 "mux1".to_string(),
                 MuxOptions {
+                    mask: Arc::new(MaskList::default()),
                     replay_policy: ReplayTurns::Unbounded,
                     mux_ttl: Duration::from_secs(60),
                     client_tool_policy: ClientToolPolicy::default(),

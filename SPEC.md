@@ -226,7 +226,7 @@ to run; it makes a session safe to share, as far as §12 says.
 
 ## 6. Masking
 
-- **R-SPT-14 (masking before anything leaves).** `planned`
+- **R-SPT-14 (masking before anything leaves).** `partly` (SPT-5: everything the agent sends is masked before fan-out and replay; the journal's `note` per match, and masking inputs in the journal and echoes, wait for SPT-6 and SPT-7)
   - **The list** comes from the configuration (the embedding knows the environment it gave the
     agent: BATON_SPEC R-BTN-144 classes 1 to 7, `PGPASSWORD` and `mask_env` included, and the
     harness's credential file's values) plus the leg launch's environment entries whose names end
@@ -244,7 +244,10 @@ to run; it makes a session safe to share, as far as §12 says.
     string is masked whole. A stream holds back `max(longest literal − 1, 255 for a bearer
     pattern, 16 KiB inside an open PEM block)` bytes. Held bytes are released, masked, as one more
     chunk of the same kind, before the next message of that session that is not a chunk of that
-    stream, or after 250 ms; so order is never changed.
+    stream, before any response (which names no session and may settle a prompt, whose text
+    must leave first), or after 250 ms; so order is never changed. A chunk that carries anything
+    but its text (annotations, `_meta`) is masked whole, not as part of a stream. Launch values
+    over 64 KiB are skipped, not refused: only the configuration can be refused.
   - **Every match writes a `note`** naming the list entry's index, never its value, so masking can
     never hide something silently.
 - **R-SPT-15 (masking's limit).** `planned` Masking catches accidents. It does not stop an agent that

@@ -326,6 +326,20 @@ Anything else is never sent to a client and never replayed. Other agent
 requests are answered `-32601` (method not routed) by the mux. A refused line
 is logged by its length and reason only. See SPEC.md R-SPT-12.
 
+## Masking (Spotter, SPT-5)
+
+Everything the agent sends is masked before any client or the replay sees it
+(SPEC.md R-SPT-14). The list: the configuration's `masking.literals`, the values
+of the launch's secret-named environment variables (`*_KEY`, `*_TOKEN`,
+`*_SECRET`, `*_PASSWORD`, `*_PAT`, `PGPASSWORD`, and names given with
+`--mask-env`), each literal's base64 and URL-encoded forms, bearer tokens by
+the configuration's `masking.bearer_prefixes`, and private-key blocks. A match
+becomes `***`; ids (`sessionId`, `toolCallId`, `messageId`, `optionId`) are never
+masked. Message and thought chunks are masked as one stream per session, so a
+secret split across chunks is caught; a few bytes are held back and released
+within 250 ms. Masking catches accidents, not an agent that means to leak: it
+can encode a value first (R-SPT-15). Spawn mode masks nothing, as acp-mux.
+
 ## Agent-Initiated Requests
 
 When the agent sends a JSON-RPC request to clients:
