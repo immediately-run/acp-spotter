@@ -1,9 +1,12 @@
 ---
 id: SPT-12
 title: "SPT-12 — The agent's output is an allowlist: strict JSON-RPC, and nothing else reaches a client"
-status: available
+status: done
+prs: [https://github.com/immediately-run/acp-spotter/pull/3]
 depends_on: [SPT-2]
 description: Forward from the agent only strict JSON-RPC 2.0 messages of the allowed kinds (session/update for the session, session/request_permission, responses to the server's requests, configured _-notifications); journal everything else as a masked note and never send or replay it; answer other agent requests -32601.
+assignee: Claude
+updated: 2026-12-01
 ---
 
 **Brief:** the owner, 2026-12-01 (in a Claude Code session): "I'd fork acp-mux as spotter ( with proper attribution, of course), add what we need, and release it. Under the same MIT license." Filed from SPT-2's review ([the record](../docs/review/2026-12-01-spt-2.md)).
@@ -37,8 +40,12 @@ An agent line with a fractional id, a non-object line, a batch array, a client-t
 
 ### Exit criteria
 
-- [ ] The tests pass; clippy and fmt clean; R-SPT-12's allowlist marked built.
+- [x] The tests pass; clippy and fmt clean; R-SPT-12's allowlist marked built.
 
 ## Status
 
 _filed 2026-12-01._
+
+_2026-12-01: claimed by Claude._
+
+_2026-12-01: built: agent lines parsed strictly (a request id an integer or a string), forwarded only as session/update for the session, $/cancel_request, session/request_permission or a response, re-serialized by the server; every other agent request answered -32601; refused lines logged by length and reason; an update for another session dropped, not followed. Also found and closed: forwarding the agent's raw bytes let duplicate keys show a client a different message than the server checked. Tests in src/mux/actor.rs; the main one fails against the old code (checked). Left to other tickets: configured _-notifications (SPT-3), the journal note (SPT-6)._

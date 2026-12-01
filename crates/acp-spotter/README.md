@@ -309,12 +309,29 @@ Cached:
 When a later subscriber sends `initialize` or `session/new`, the mux can answer
 from cache without forwarding to the agent.
 
+## What The Agent May Send (Spotter, SPT-12)
+
+Every line the agent writes is parsed strictly before anything reaches a client:
+a JSON-RPC 2.0 object, and a request's `id` an integer or a string. Only these
+are forwarded, as Spotter's own serialization of what it parsed, never the
+agent's bytes:
+
+- `session/update` notifications for the mux's session (an update naming
+  another session is dropped, not followed);
+- the agent's `$/cancel_request` for one of its own requests;
+- `session/request_permission` requests;
+- responses to the requests the mux sent.
+
+Anything else is never sent to a client and never replayed. Other agent
+requests are answered `-32601` (method not routed) by the mux. A refused line
+is logged by its length and reason only. See SPEC.md R-SPT-12.
+
 ## Agent-Initiated Requests
 
 When the agent sends a JSON-RPC request to clients:
 
 1. The mux records the request id as in flight.
-2. The mux broadcasts the raw request to all subscribers.
+2. The mux broadcasts the request, re-serialized, to all subscribers.
 3. The first subscriber response for that id is forwarded to the agent.
 4. Later duplicate responses for that id are dropped.
 
@@ -331,12 +348,14 @@ So the core defaults are fail-closed:
 
 - `initialize.params.clientCapabilities.fs` is stripped before forwarding.
 - `initialize.params.clientCapabilities.terminal` is stripped before forwarding.
-- Runtime `fs/*` and `terminal/*` agent requests are blocked with JSON-RPC
-  error `-32000`.
+- Runtime `fs/*` and `terminal/*` agent requests are answered with JSON-RPC
+  error `-32601` (method not routed), as every agent request Spotter does not
+  route is.
 - Blocked client-tool requests are not broadcast and are not replayed.
 
-`--unsafe-debug-client-tool-broadcast` disables that protection and raw-broadcasts
-those requests. Use it only for diagnostics.
+`--unsafe-debug-client-tool-broadcast` disables that protection and broadcasts
+those requests. Use it only for diagnostics; Spotter's launcher mode will refuse
+it (SPEC.md R-SPT-26).
 
 ## CLI
 
@@ -356,7 +375,7 @@ Flags:
 | `--agent-cmd` | none | Command and whitespace-split args used to spawn each mux's ACP agent. |
 | `--mux-ttl-seconds` | `60` | Seconds to retain an empty mux before shutting down its agent. |
 | `--replay-turns` | `unbounded` | In-memory replay policy. |
-| `--unsafe-debug-client-tool-broadcast` | `false` | Raw-broadcast delegated `fs/*` and `terminal/*` requests. |
+| `--unsafe-debug-client-tool-broadcast` | `false` | Broadcast delegated `fs/*` and `terminal/*` requests (diagnostics only). |
 | `--log-level` | `info` | Logging level. `RUST_LOG` takes precedence. |
 
 `--agent-cmd` is split on whitespace and is not run through a shell. Put

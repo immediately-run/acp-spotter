@@ -168,13 +168,18 @@ to run; it makes a session safe to share, as far as §12 says.
 - **R-SPT-12 (what reaches whom).** `partly` acp-mux's routing stays: request ids rewritten per
   client, a response only to the client that asked, notifications fanned out, a replay for a
   joining client (`built`). Amended:
-  - **From the agent, an allowlist.** A line from the agent is forwarded only if it is a strict
-    JSON-RPC 2.0 object (an `id`, when present, an integer or a string) of an allowed kind: a
-    `session/update` notification for the session, a `session/request_permission` request, a
-    response to a request the server sent, or a `_spotter/*`-free `_`-extension notification the
-    configuration allows. Anything else, a line that does not parse included, is never sent to a
-    client or replayed; it is journalled as a masked, cut `note`. An agent request not on the
-    list is answered `-32601` by the server.
+  - **From the agent, an allowlist** (`built` by SPT-12, except the configured `_`-extension
+    notifications, which wait for the configuration, SPT-3, and the journal's `note`, SPT-6). A line
+    from the agent is forwarded only if it is a strict JSON-RPC 2.0 object (a request's `id` an
+    integer or a string) of an allowed kind: a `session/update` notification for the session, the
+    agent's `$/cancel_request` for one of its own requests, a `session/request_permission`
+    request, a response to a request the server sent, or a `_spotter/*`-free `_`-extension
+    notification the configuration allows. Anything else, a line that does not parse included, is
+    never sent to a client or replayed; it is journalled as a masked, cut `note`. An agent request
+    not on the list is answered `-32601` by the server.
+  - **The server's encoding, never the agent's bytes** (`built`). What a client receives from the
+    agent is the server's serialization of what it parsed, so a duplicate key or another parser
+    difference cannot make a client read a message the server did not.
   - **Agent requests go to whom §5's table says**, and are resolved by the first eligible answer.
     The others are told with `_spotter/request_resolved`. When the server forwards
     `session/cancel`, it answers every pending `session/request_permission` of the session
@@ -352,7 +357,8 @@ to run; it makes a session safe to share, as far as §12 says.
 - **R-SPT-28 (errors and close codes).** `planned` Spotter's JSON-RPC errors use codes outside ACP's
   (`-32000` is ACP's "authentication required"; `-32002` its unknown session):
   `-33001` not permitted (§5), `-33002` busy or queue full, `-33003` invalid launch or hello,
-  `-33004` not in scope for 0.1; `-32601` for a method not routed; `-32800` for a withdrawn queued
+  `-33004` not in scope for 0.1; `-32601` for a method not routed (`built` for agent requests,
+  SPT-12); `-32800` for a withdrawn queued
   prompt. WebSocket close codes: 4401 join refused or late, 4408 join expired, 4413 frame too
   large, 4429 too many connections, 4503 server draining.
 - **R-SPT-29 (bounds).** `planned` Every queue and read is bounded: per client, at most 1024 frames
