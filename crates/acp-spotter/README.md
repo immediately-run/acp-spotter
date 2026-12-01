@@ -340,6 +340,27 @@ secret split across chunks is caught; a few bytes are held back and released
 within 250 ms. Masking catches accidents, not an agent that means to leak: it
 can encode a value first (R-SPT-15). Spawn mode masks nothing, as acp-mux.
 
+## The Journal (Spotter, SPT-6)
+
+In launcher mode every message in and out of the agent is recorded once, with
+its author, in the configuration's `journal_dir` (SPEC.md §7): one JSON record
+per line, hash-chained from the run's mux id and nonce, in create-only 16 MiB
+segments. The agent's output is recorded masked; inputs are masked as they are
+written. A host follows it while the session runs, and verifies it:
+
+```sh
+acp-spotter follow --dir /var/lib/acp-spotter/journal            # streams records until spotter.end
+acp-spotter follow --dir … --from 1207 --expect <hash of record 1206>   # resume after a drop
+acp-spotter journal-verify --dir … --h0 <h_0 the host computed>  # check a whole journal
+```
+
+`follow` verifies every record as it streams, and exits non-zero, writing
+nothing more, on a record that does not chain or when the server is gone
+without `spotter.end`. The host should recompute the chain itself rather than
+trust the follower (`acp_spotter::journal::h0` and `check_line`). A journal that
+cannot be written, or reaches its cap, ends the session: it does not go on
+unrecorded (R-SPT-19).
+
 ## Agent-Initiated Requests
 
 When the agent sends a JSON-RPC request to clients:

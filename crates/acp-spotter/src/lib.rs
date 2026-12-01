@@ -6,6 +6,7 @@ pub mod cli;
 pub mod config;
 pub mod extension;
 pub mod join;
+pub mod journal;
 pub mod jsonrpc;
 pub mod launch;
 pub mod launcher;

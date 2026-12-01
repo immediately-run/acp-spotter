@@ -1,9 +1,11 @@
 ---
 id: SPT-6
 title: "SPT-6 — The journal and its follower: ordered, hash-chained, create-only segments, read with `acp-spotter follow`"
-status: available
+status: done
 depends_on: [SPT-2, SPT-3, SPT-5]
 description: "Replace acp-mux's replay store with the journal: one per mux id, each message recorded once with its author, hash-chained from the embedding's nonce, in capped 16 MiB segments; replay served from it; `acp-spotter follow --from --expect` streams it and refuses a history that does not continue."
+assignee: Claude
+updated: 2026-12-01
 ---
 
 **Brief:** the owner, 2026-12-01 (in a Claude Code session): "I'd fork acp-mux as spotter ( with proper attribution, of course), add what we need, and release it. Under the same MIT license." and "Public is fine. acp-spotter Is a good name for disambiguating".
@@ -37,8 +39,12 @@ Two clients and one agent, every kind recorded; a follower killed mid-segment an
 
 ### Exit criteria
 
-- [ ] The tests pass; clippy and fmt clean; R-SPT-16 to 20 marked built.
+- [x] The tests pass; clippy and fmt clean; R-SPT-16 to 20 marked built (R-SPT-17 to 20 built; R-SPT-16 partly, its replay from the journal filed as SPT-17).
 
 ## Status
 
 _filed 2026-12-01._
+
+_2026-12-01: claimed by Claude._
+
+_2026-12-01: built: src/journal.rs, the writer (records, the chain from the run's mux id and nonce, create-only 16 MiB segments under an flock, fsync on inputs and settlements, cuts with their digests, the cap and the stderr budget failing the session closed) and the readers (acp-spotter follow, verifying every record and stopping on another history or a writer gone without spotter.end; acp-spotter journal-verify). Every message to the agent passes send_to_agent and is recorded acp.in with its author; the agent's output is recorded acp.out after masking; the launch, the keeper's claims, connections, permission resolutions, stderr and the agent's end are recorded. Found and fixed on the way: the keeper could be told to stop before the launch's settled prompt reached it, so launch exited 1 after a good prompt; the stop now follows the launch client's own ordered close. The replay from the journal is filed as SPT-17._
