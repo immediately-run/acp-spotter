@@ -267,6 +267,9 @@ fn floor_char_boundary(text: &str, mut at: usize) -> usize {
 struct Stream {
     held: String,
     since: Option<Instant>,
+    /// The `messageId` of the message the held text belongs to, when the agent names one (ACP's
+    /// message ids; opencode sends one on every chunk, SPT-19).
+    message_id: Option<String>,
 }
 
 /// The masking stage for one session: the list, and the open streams.
@@ -294,9 +297,20 @@ impl Masker {
             return vec![frame];
         }
         let mut out = Vec::new();
-        if let Some((session, kind, text)) = stream_chunk(&frame) {
+        if let Some((session, kind, text, message_id)) = stream_chunk(&frame) {
             // A chunk of another kind in this session ends that session's other streams.
             out.extend(self.release_session(&session, Some(&kind)));
+            // A chunk of another message ends this stream's held text, which leaves under its own
+            // message's id.
+            let key = (session.clone(), kind.clone());
+            if self
+                .streams
+                .get(&key)
+                .is_some_and(|s| s.message_id != message_id)
+            {
+                out.extend(self.release(&session, &kind));
+            }
+            self.streams.entry(key).or_default().message_id = message_id;
             let emitted = self.push(&session, &kind, &text);
             if !emitted.is_empty() {
                 out.push(with_chunk_text(frame, &emitted));
@@ -435,15 +449,17 @@ impl Masker {
             return None;
         }
         let held = std::mem::take(&mut stream.held);
+        let message_id = stream.message_id.clone();
         let (text, n) = self.list.mask_whole(&held);
         self.note(n);
+        let mut update = json!({"sessionUpdate": kind, "content": {"type": "text", "text": text}});
+        if let Some(id) = message_id {
+            update["messageId"] = json!(id);
+        }
         Some(Incoming::Notification(IncomingNotification {
             jsonrpc: JsonRpcVersion,
             method: "session/update".into(),
-            params: Some(json!({
-                "sessionId": session,
-                "update": {"sessionUpdate": kind, "content": {"type": "text", "text": text}},
-            })),
+            params: Some(json!({"sessionId": session, "update": update})),
         }))
     }
 
@@ -468,8 +484,11 @@ impl Masker {
     }
 }
 
-/// `(session, kind, text)` for a text chunk update that forms a stream.
-fn stream_chunk(frame: &Incoming) -> Option<(String, String, String)> {
+/// The most a chunk's `messageId` may be and still form a stream.
+const MESSAGE_ID_MAX: usize = 256;
+
+/// `(session, kind, text, message id)` for a text chunk update that forms a stream.
+fn stream_chunk(frame: &Incoming) -> Option<(String, String, String, Option<String>)> {
     let Incoming::Notification(n) = frame else {
         return None;
     };
@@ -486,7 +505,13 @@ fn stream_chunk(frame: &Incoming) -> Option<(String, String, String)> {
     if content.get("type")?.as_str()? != "text" {
         return None;
     }
-    // A chunk with anything but its text to mask (annotations, _meta) is masked whole instead.
+    // A chunk with anything but its text and its message's id to mask (annotations, _meta) is
+    // masked whole instead.
+    let message_id = match update.get("messageId") {
+        None => None,
+        Some(Value::String(id)) if id.len() <= MESSAGE_ID_MAX => Some(id.clone()),
+        Some(_) => return None,
+    };
     let only_text = content
         .as_object()?
         .keys()
@@ -494,7 +519,7 @@ fn stream_chunk(frame: &Incoming) -> Option<(String, String, String)> {
         && update
             .as_object()?
             .keys()
-            .all(|k| k == "sessionUpdate" || k == "content");
+            .all(|k| k == "sessionUpdate" || k == "content" || k == "messageId");
     if !only_text {
         return None;
     }
@@ -502,6 +527,7 @@ fn stream_chunk(frame: &Incoming) -> Option<(String, String, String)> {
         params.get("sessionId")?.as_str()?.to_string(),
         kind.to_string(),
         content.get("text")?.as_str()?.to_string(),
+        message_id,
     ))
 }
 
@@ -550,6 +576,47 @@ mod tests {
         Incoming::from_value(json!({"jsonrpc":"2.0","method":"session/update","params":{
             "sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}}}))
         .unwrap()
+    }
+
+    fn chunk_in(message: &str, text: &str) -> Incoming {
+        Incoming::from_value(json!({"jsonrpc":"2.0","method":"session/update","params":{
+            "sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","messageId":message,
+            "content":{"type":"text","text":text}}}}))
+        .unwrap()
+    }
+
+    /// opencode names each chunk's message (SPT-19): a literal split across two chunks of one
+    /// message is still caught, and held text leaves with its own message's id when the next
+    /// message starts.
+    #[test]
+    fn chunks_with_a_message_id_form_one_stream_per_message() {
+        let mut m = Masker::new(list());
+        let mut out = m.process(chunk_in("m1", &format!("the key is {}", &SECRET[..8])));
+        out.extend(m.process(chunk_in("m1", &format!("{} ok", &SECRET[8..]))));
+        out.extend(m.release_due(Instant::now() + RELEASE_AFTER));
+        let all = texts(&out);
+        assert!(!all.contains(SECRET) && all.contains("***"), "{all}");
+
+        let mut m = Masker::new(list());
+        let mut out = m.process(chunk_in("m1", "first message, held tail"));
+        out.extend(m.process(chunk_in("m2", "second")));
+        out.extend(m.release_due(Instant::now() + RELEASE_AFTER));
+        let ids: Vec<String> = out
+            .iter()
+            .filter_map(|f| match f {
+                Incoming::Notification(n) => n.params.as_ref()?["update"]["messageId"]
+                    .as_str()
+                    .map(str::to_string),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            ids.iter().take_while(|i| *i == "m1").count() >= 1,
+            "{ids:?}"
+        );
+        let first_m2 = ids.iter().position(|i| i == "m2").unwrap();
+        assert!(ids[..first_m2].iter().all(|i| i == "m1"), "{ids:?}");
+        assert!(texts(&out).starts_with("first message, held tail"));
     }
 
     fn texts(frames: &[Incoming]) -> String {
