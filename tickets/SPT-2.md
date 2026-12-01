@@ -1,9 +1,10 @@
 ---
 id: SPT-2
 title: SPT-2 — Adversarial review of SPEC.md, and the owner's answers to its open questions
-status: available
+status: in-progress
 depends_on: []
 description: "Review SPEC.md before any code ticket starts: independent reviewers look for contradictions, unstated assumptions, security holes in the transports, joins, masking and journal, and rules too vague to build; every finding is closed by an amendment or a reply, and the owner answers §14."
+assignee: Claude
 ---
 
 **Brief:** the owner, 2026-12-01 (in a Claude Code session): "I'd fork acp-mux as spotter ( with proper attribution, of course), add what we need, and release it. Under the same MIT license." and "Public is fine. acp-spotter Is a good name for disambiguating".
@@ -44,3 +45,5 @@ None: a review.
 ## Status
 
 _filed 2026-12-01._
+
+_2026-12-01: claimed by Claude._
