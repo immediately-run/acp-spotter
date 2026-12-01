@@ -1,9 +1,10 @@
 ---
 id: SPT-16
 title: "SPT-16 — The operator socket as an ACP client: the operator prompts, cancels and answers as itself"
-status: available
+status: done
 depends_on: [SPT-4]
 description: A connection on the operator socket whose first message is an ACP request becomes a client of the session with authority operator, as R-SPT-32 allows; control connections stay as they are.
+updated: 2026-12-01
 ---
 
 **Brief:** split from SPT-4 while building it (2026-12-01): the authority table has an operator class, but the operator socket carries only Spotter's own control requests so far. The owner's standing instruction for Spotter: "continue working without asking for permission", notifying only of major architectural decisions or Fieldhouse integration questions.
@@ -36,8 +37,10 @@ An operator client prompts and is answered; a person's view join cannot do the s
 
 ### Exit criteria
 
-- [ ] The tests pass; clippy and fmt clean; R-SPT-7's operator row and R-SPT-32's operator column marked built.
+- [x] The tests pass; clippy and fmt clean; R-SPT-7's operator row and R-SPT-32's operator column marked built.
 
 ## Status
 
 _filed 2026-12-01._
+
+_2026-12-01: done._

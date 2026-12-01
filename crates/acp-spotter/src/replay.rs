@@ -62,6 +62,62 @@ pub fn frames_for(record: &Value) -> Vec<Value> {
     }
 }
 
+/// The frames of a journal's records up to `upto`, read from disk a line at a time (SPEC
+/// R-SPT-16), for any transport to send at its client's pace.
+pub struct Reader {
+    segments: std::collections::VecDeque<PathBuf>,
+    lines: Option<tokio::io::Lines<tokio::io::BufReader<tokio::fs::File>>>,
+    upto: u64,
+    ready: std::collections::VecDeque<Value>,
+    done: bool,
+}
+
+impl Reader {
+    pub fn new(dir: &Path, upto: u64) -> std::io::Result<Self> {
+        Ok(Self {
+            segments: segments(dir)?.into(),
+            lines: None,
+            upto,
+            ready: Default::default(),
+            done: false,
+        })
+    }
+
+    /// The next frame, or `None` once every record up to `upto` has been read.
+    pub async fn next(&mut self) -> std::io::Result<Option<Value>> {
+        use tokio::io::AsyncBufReadExt;
+        loop {
+            if let Some(frame) = self.ready.pop_front() {
+                return Ok(Some(frame));
+            }
+            if self.done {
+                return Ok(None);
+            }
+            let Some(lines) = self.lines.as_mut() else {
+                let Some(seg) = self.segments.pop_front() else {
+                    self.done = true;
+                    continue;
+                };
+                let file = tokio::fs::File::open(&seg).await?;
+                self.lines = Some(tokio::io::BufReader::new(file).lines());
+                continue;
+            };
+            let Some(line) = lines.next_line().await? else {
+                self.lines = None;
+                continue;
+            };
+            let Ok(record) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if record["seq"].as_u64().is_none_or(|seq| seq > self.upto) {
+                self.done = true;
+                continue;
+            }
+            self.ready.extend(frames_for(&record));
+        }
+    }
+}
+
 /// The journal's segments, in order.
 pub fn segments(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     let mut segs: Vec<PathBuf> = std::fs::read_dir(dir)?

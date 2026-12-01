@@ -116,7 +116,7 @@ to run; it makes a session safe to share, as far as §12 says.
 
 ## 4. Clients and joins
 
-- **R-SPT-7 (three transports, and nothing else).** `partly` The server listens on exactly:
+- **R-SPT-7 (three transports, and nothing else).** `built` (SPT-3, SPT-4, SPT-16) The server listens on exactly:
 
   | Transport | Who may connect | Author class |
   |---|---|---|
@@ -127,7 +127,9 @@ to run; it makes a session safe to share, as far as §12 says.
   In the launcher mode, `/debug/sessions` and `/acp/sessions` are off, the only mux id served is
   the configured one, and a request naming another is closed before anything is allocated
   (`built`, SPT-3, as are both Unix sockets and their uid checks; the WebSocket's joins, SPT-4).
-  The operator socket as an ACP client connection is not built (SPT-16).
+  A connection on the operator socket whose first message is ACP, not `_spotter/*`, is a client
+  of the session with authority `operator`, labelled `operator#<n>`, its lines at most 1 MiB; at
+  most 3 at once, so one operator slot stays free for `drain` (`built`, SPT-16).
 - **R-SPT-8 (the author is the transport's).** `built` (SPT-4: authors from the transport, `_meta.spotter` stripped both ways, server-made labels; SPT-7: the echo and `_spotter/input`) An input's author is the author class and
   identity of the connection it arrived on. The server strips every `_meta.spotter` key, at every
   depth, from everything clients and the agent send, and adds its own. Prompts reach the agent
@@ -204,7 +206,7 @@ to run; it makes a session safe to share, as far as §12 says.
     `_spotter/detach`; `after_message`, which acp-mux silently treated as `full`, is refused until
     it works.
   - `--unsafe-debug-client-tool-broadcast` is refused in the launcher mode (R-SPT-26).
-- **R-SPT-32 (the authority table).** `built` (SPT-4, for persons and the server's own launch client; the operator's ACP connection is SPT-16) What each author may send. Everything not listed is
+- **R-SPT-32 (the authority table).** `built` (SPT-4, for persons and the server's own launch client; SPT-16, the operator) What each author may send. Everything not listed is
   refused with the code R-SPT-28 names (a request) or dropped with a `note` (a notification or a
   response). `_`-extension methods other than `_spotter/*` are refused for every client.
 
@@ -411,13 +413,13 @@ to run; it makes a session safe to share, as far as §12 says.
   SPT-12); `-32800` for a withdrawn queued
   prompt. WebSocket close codes: 4401 join refused or late, 4408 join expired, 4413 frame too
   large, 4429 too many connections, 4503 server draining.
-- **R-SPT-29 (bounds).** `built` (SPT-14; the operator's reserved slot matters once SPT-16 gives it a long-lived connection) Every queue and read is bounded: per client, at most 1024 frames
+- **R-SPT-29 (bounds).** `built` (SPT-14, SPT-16) Every queue and read is bounded: per client, at most 1024 frames
   or 16 MiB waiting to be sent, past which the client is closed (4429) and sent nothing more; a
   client frame at most 1 MiB (4413; past 16 MiB the WebSocket layer refuses it outright); an agent
   line at most 8 MiB, past which the line is read through to its newline, never held, and
   discarded, with a `note` giving its length (on stderr, an `agent.stderr` record saying so); at
   most 32 person connections, counted from their first byte, so peers holding their join window
-  count, and turned away past that with 1013; 16 local connections in their first-line window;
+  count, and turned away past that with 4429; 16 local connections in their first-line window;
   and 4 operator connections, with one operator slot kept free for `drain`; and R-SPT-13's prompt
   queues. The embedding gives the server a memory limit (§11).
 

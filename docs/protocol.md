@@ -20,6 +20,12 @@ Requests, each answered on the same connection; a connection may send several.
 | `_spotter/close_launch` | none | `{}` |
 | `_spotter/drain` | `{"within": seconds}`, optional, more than 0 and at most 60 (default 5) | `{"seq": n}`, the journal's last record, once `spotter.end` is written; `-32602` for a bound out of range |
 
+A connection whose first message is an ACP request (not `_spotter/*`) is instead an ACP client of
+the session as the operator ([SPT-16](../tickets/SPT-16.md)): newline-delimited JSON-RPC both ways,
+labelled `operator#<n>`, with what SPEC R-SPT-32's operator column allows, a replay of the journal
+first, and lines of at most 1 MiB. At most three such clients connect at once (`-33002` past that),
+and one connected before the launch is answered `-33002`.
+
 `expect_launch` opens the launch window for one launch: the next accepted launch closes it
 (SPEC R-SPT-4).
 
@@ -27,7 +33,7 @@ Requests, each answered on the same connection; a connection may send several.
 (`-33001` for a request), answers each pending `session/request_permission` with
 `{"outcome": {"outcome": "cancelled"}}`, sends `session/cancel` for a prompt in flight, and ends the
 session when the prompt settles or a little before the bound, whichever is first: `spotter.end`
-with the reason `drained`, every client closed (WebSocket close 1001), and `_spotter/stop` to the
+with the reason `drained`, every client closed (WebSocket close 4503), and `_spotter/stop` to the
 keeper. The server then exits, releasing the journal's lock. `acp-spotter drain --socket
 <runtime_dir>/operator.sock [--within <s>]` sends it and prints the journal's last sequence number.
 

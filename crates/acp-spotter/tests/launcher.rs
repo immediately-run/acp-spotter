@@ -797,7 +797,7 @@ async fn person_slots_are_capped_and_the_operator_still_gets_in() {
     )
     .await
     .unwrap();
-    assert_eq!(close_code_of(late).await, Some(CloseCode::Again));
+    assert_eq!(close_code_of(late).await, Some(CloseCode::Library(4429)));
     server.open_launch_window();
     drop(idle);
 }
@@ -907,4 +907,51 @@ async fn a_client_joining_mid_turn_sees_every_update_once() {
         "{got:?}"
     );
     assert_eq!(chunk_texts(&got, "agent_message_chunk").len(), 2, "{got:?}");
+}
+
+/// SPT-16: a connection on the operator socket whose first message is ACP is a client of the
+/// session as the operator: it prompts, is answered, and is journalled as `operator`.
+#[test]
+fn the_operator_prompts_on_its_own_socket() {
+    use std::io::BufRead;
+    let server = Server::start("operator-acp");
+    server.open_launch_window();
+    assert_eq!(run(server.launch(None, &[])).status.code(), Some(0));
+    let conn = UnixStream::connect(server.operator()).unwrap();
+    conn.set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut write = conn.try_clone().unwrap();
+    let mut lines = std::io::BufReader::new(conn).lines();
+    let mut answer = |id: u64| -> Value {
+        loop {
+            let v: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+            if v["id"] == id && v.get("method").is_none() {
+                return v;
+            }
+        }
+    };
+    writeln!(
+        write,
+        "{}",
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": 1, "clientCapabilities": {}}})
+    )
+    .unwrap();
+    assert_eq!(answer(1)["result"]["protocolVersion"], 1);
+    writeln!(
+        write,
+        "{}",
+        json!({"jsonrpc": "2.0", "id": 2, "method": "session/prompt",
+        "params": {"sessionId": "sess-mock", "prompt": [{"type": "text", "text": "from ops"}]}})
+    )
+    .unwrap();
+    assert_eq!(answer(2)["result"]["stopReason"], "end_turn");
+    let prompt = journal_records(&server)
+        .into_iter()
+        .find(|r| r["k"] == "acp.in" && r["m"]["method"] == "session/prompt")
+        .unwrap();
+    assert_eq!(prompt["by"]["class"], "operator");
+    assert_eq!(prompt["by"]["conn"], "operator#0");
+    // A control connection beside it still works.
+    server.open_launch_window_expect_refused();
 }
