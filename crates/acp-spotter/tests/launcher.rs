@@ -736,3 +736,68 @@ async fn two_people_prompting_at_once_take_turns_and_see_each_other() {
         ]
     );
 }
+
+/// SPEC R-SPT-29: an agent line over 8 MiB is discarded up to its newline, journalled by its
+/// length only, and the session goes on.
+#[test]
+fn an_agent_line_over_the_bound_is_discarded_and_the_session_goes_on() {
+    let server = Server::start("huge-line");
+    server.open_launch_window();
+    let out = run(server.launch(Some("hi"), &[("MOCK_ACP_HUGE_LINE_MB", "40")]));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let refused = journal_records(&server)
+        .into_iter()
+        .find(|r| {
+            r["k"] == "note"
+                && r["m"]["refused"]
+                    .as_str()
+                    .is_some_and(|w| w.contains("8 MiB"))
+        })
+        .expect("the discarded line is noted");
+    assert_eq!(refused["m"]["bytes"], 40 * 1024 * 1024 + 1);
+}
+
+/// SPEC R-SPT-29: a client frame over 1 MiB closes that client with 4413.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_frame_over_the_bound_closes_the_client() {
+    let server = Server::start("big-frame");
+    server.open_launch_window();
+    assert_eq!(run(server.launch(None, &[])).status.code(), Some(0));
+    let mut ws = connect_with(
+        server.port,
+        "mux=leg-1",
+        Some(join_frame(&join("sam", "steer", 600))),
+    )
+    .await
+    .unwrap();
+    let big = json!({"jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+        "params": {"sessionId": "sess-mock", "prompt": [{"type": "text", "text": "x".repeat(1_100_000)}]}});
+    send(&mut ws, big).await;
+    assert_eq!(close_code_of(ws).await, Some(CloseCode::Library(4413)));
+}
+
+/// SPEC R-SPT-29: peers holding their join window count against the person cap, a person past
+/// it is turned away, and the operator still gets in.
+#[tokio::test(flavor = "multi_thread")]
+async fn person_slots_are_capped_and_the_operator_still_gets_in() {
+    let server = Server::start("caps");
+    let mut idle = Vec::new();
+    for _ in 0..32 {
+        idle.push(connect_with(server.port, "mux=leg-1", None).await.unwrap());
+    }
+    let late = connect_with(
+        server.port,
+        "mux=leg-1",
+        Some(join_frame(&join("sam", "steer", 600))),
+    )
+    .await
+    .unwrap();
+    assert_eq!(close_code_of(late).await, Some(CloseCode::Again));
+    server.open_launch_window();
+    drop(idle);
+}

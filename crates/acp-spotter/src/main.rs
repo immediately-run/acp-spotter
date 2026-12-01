@@ -148,6 +148,7 @@ async fn serve_launcher(path: std::path::PathBuf) -> Result<()> {
         steer_modes: Arc::new(config.steer_modes.clone()),
         steer_config_options: Arc::new(config.steer_config_options.clone()),
         connections: std::sync::atomic::AtomicU64::new(0),
+        open: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
     });
     if config.join_keys.is_empty() {
         tracing::warn!("no join keys configured: no person can join this session");

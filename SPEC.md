@@ -405,11 +405,15 @@ to run; it makes a session safe to share, as far as §12 says.
   SPT-12); `-32800` for a withdrawn queued
   prompt. WebSocket close codes: 4401 join refused or late, 4408 join expired, 4413 frame too
   large, 4429 too many connections, 4503 server draining.
-- **R-SPT-29 (bounds).** `planned` Every queue and read is bounded: per client, at most 1024 frames
-  or 16 MiB waiting to be sent, past which the client is closed (4429); a client frame at most
-  1 MiB (4413); an agent line at most 8 MiB, past which the line is discarded up to its newline,
-  with a `note`; at most 32 person connections, 16 local and 4 operator, with one operator slot
-  kept free; and R-SPT-13's prompt queues. The embedding gives the server a memory limit (§11).
+- **R-SPT-29 (bounds).** `built` (SPT-14; the operator's reserved slot matters once SPT-16 gives it a long-lived connection) Every queue and read is bounded: per client, at most 1024 frames
+  or 16 MiB waiting to be sent, past which the client is closed (4429) and sent nothing more; a
+  client frame at most 1 MiB (4413; past 16 MiB the WebSocket layer refuses it outright); an agent
+  line at most 8 MiB, past which the line is read through to its newline, never held, and
+  discarded, with a `note` giving its length (on stderr, an `agent.stderr` record saying so); at
+  most 32 person connections, counted from their first byte, so peers holding their join window
+  count, and turned away past that with 1013; 16 local connections in their first-line window;
+  and 4 operator connections, with one operator slot kept free for `drain`; and R-SPT-13's prompt
+  queues. The embedding gives the server a memory limit (§11).
 
 ### Embeddings
 

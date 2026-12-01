@@ -24,6 +24,8 @@
 //!   variable NAME as the one message chunk, so a test sees the agent's
 //!   environment.
 //! - `MOCK_ACP_EXIT_AFTER_PROMPT=1` — exit after answering the first prompt.
+//! - `MOCK_ACP_HUGE_LINE_MB=N` — on `session/prompt`, first write one line of N MiB that is
+//!   not JSON, as an agent gone wrong might (SPT-14).
 //! - `MOCK_ACP_PROMPT_DELAY_MS=N` — sleep N ms before responding to
 //!   `session/prompt`. Lets a test keep a permission request open while a
 //!   second client attaches.
@@ -48,6 +50,10 @@ fn main() {
     let emit_permission = env::var("MOCK_ACP_EMIT_PERMISSION")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
+    let huge_line_mb = env::var("MOCK_ACP_HUGE_LINE_MB")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
     let prompt_delay_ms = env::var("MOCK_ACP_PROMPT_DELAY_MS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
@@ -139,6 +145,14 @@ fn main() {
             }
             "session/prompt" => {
                 prompt_count += 1;
+                if huge_line_mb > 0 {
+                    let chunk = vec![b'a'; 1024 * 1024];
+                    for _ in 0..huge_line_mb {
+                        let _ = stdout.write_all(&chunk);
+                    }
+                    let _ = stdout.write_all(b"\n");
+                    let _ = stdout.flush();
+                }
                 let sess = frame
                     .get("params")
                     .and_then(|p| p.get("sessionId"))
