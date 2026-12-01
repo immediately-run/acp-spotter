@@ -2,6 +2,7 @@
 id: SPT-3
 title: "SPT-3 — Attach to an agent a launcher started: the configuration, the agent transport, the local socket and `launch`"
 status: done
+prs: [https://github.com/immediately-run/acp-spotter/pull/4]
 depends_on: [SPT-2]
 description: "Spotter attaches to an agent a launcher started rather than spawning it: an agent-transport seam in place of acp-mux's spawned process, the local socket with peer-uid checks, `acp-spotter launch` (the keeper) and `acp-spotter prompt`, with observed and claimed facts kept apart."
 assignee: Claude
