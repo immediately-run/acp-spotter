@@ -1,165 +1,64 @@
-# acp-mux
+# Spotter (`acp-spotter`)
 
-`acp-mux` is a Rust workspace for running one stdio ACP agent behind a
-WebSocket multiplexer.
+Spotter lets several people and clients share one live [Agent Client
+Protocol](https://agentclientprotocol.com) (ACP) session: an agent harness such as
+Claude Code, Codex, opencode or Gemini CLI, or a plain command-line tool wrapped as an
+agent. One agent process, many clients. Every input is attributed to the person who
+sent it, secrets are masked before anything fans out, and the whole session is
+written to an ordered journal that a host can follow while the session runs.
 
-It contains two binaries:
+A spotter watches someone work and steps in when needed. Watching is the default;
+stepping in is a grant.
 
-- `acp-mux`: the provider-neutral core mux.
-- `rooms`: the Rooms collaboration layer built on top of the core mux.
+> **Status:** early. Spotter is a fork of
+> [acp-mux](https://github.com/lsaether/acp-mux) by Logan Saether, whose core
+> multiplexer it builds on. What Spotter adds is specified in [SPEC.md](SPEC.md) and
+> tracked as tickets in [`tickets/`](tickets/). Until those land, the binary behaves
+> like acp-mux's core under a new name.
 
-The split is intentional. The core knows how to multiplex JSON-RPC ACP traffic.
-Rooms adds room UX such as peers, turn lifecycle, queueing, segment lineage, and
-streamed replay markers.
+## Credit
 
-## Workspace Layout
+Spotter starts from acp-mux v0.1.3 (MIT, © 2026 Logan Saether): the JSON-RPC
+routing, request-id translation, notification fan-out, replay, first-answer
+handling of agent requests, the baseline `session/attach` and `session/detach`, and
+the fail-closed blocking of `fs/*` and `terminal/*` requests are its work. The git
+history keeps every upstream commit with its author. acp-mux's Rooms layer is not
+part of Spotter (see [CHANGELOG.md](CHANGELOG.md)).
 
-```text
-crates/acp-mux/   core ACP mux library and `acp-mux` binary
-crates/rooms/      Rooms collaboration extension and `rooms` binary
-docs/             protocol and design notes
-```
+## What Spotter adds (planned)
 
-Use the crate READMEs for exact behavior:
+See [SPEC.md](SPEC.md) for the rules and their status. In short:
 
-- [crates/acp-mux/README.md](crates/acp-mux/README.md) describes the core mux.
-- [crates/rooms/README.md](crates/rooms/README.md) describes the Rooms layer.
+- **Authenticated joins.** Who a client is comes from a verified join, never from
+  what the client says about itself.
+- **Attribution by transport.** The runner, a person and a local process each arrive
+  on their own transport, and the journal records which.
+- **Masking before fan-out.** Secret values and patterns are masked as one stream
+  per session, before any client, replay or journal sees them.
+- **The journal.** An ordered, hash-chained record of every message in and out,
+  in create-only segments, that a host follows with `acp-spotter follow` and resumes
+  from any sequence number.
+- **Attaching to an agent it did not start.** A launcher starts the agent with a
+  connected socket as its stdio, so the agent stays in its caller's process tree
+  and environment, and Spotter runs as an unprivileged user of its own.
+- **Plain command-line tools** wrapped as ACP agents.
 
-## What The Core Does
-
-The core `acp-mux` binary exposes:
-
-- `GET /healthz`
-- `GET /acp` WebSocket attach using `?mux=<id>&peer_id=<id>`
-- `GET /acp/sessions?cwd=<optional>` transient control-plane `session/list`
-- `GET /debug/sessions` core mux snapshots
-
-For each mux id, it starts one ACP agent subprocess and lets multiple WebSocket
-subscribers share that subprocess.
-
-The core owns:
-
-- stdio ACP subprocess management;
-- subscriber attach/detach and peer-id collision handling;
-- JSON-RPC request-id translation;
-- response routing back to the originating subscriber;
-- notification broadcast fanout;
-- first `initialize` and `session/new` response caching;
-- `session/load` canonical session-id rebinding;
-- in-memory replay of broadcast frames;
-- optional replay persistence for library users;
-- first-writer-wins handling for agent-initiated requests;
-- pending permission tracking for `session/attach` `pending_only`;
-- safe blocking of delegated `fs/*` and `terminal/*` client-tool requests;
-- baseline proxy-local `session/attach` and `session/detach`.
-
-The core does not emit `rooms/*` frames and does not know about turns, queues,
-rooms, segments, or Rooms metadata.
-
-## What Rooms Adds
-
-The `rooms` binary wraps the same core mux with `RoomsExtension`.
-
-Rooms adds:
-
-- `?room=` naming, with deprecated `?session=` alias;
-- `rooms/session_context`, `rooms/peer_joined`, and `rooms/peer_left`;
-- turn lifecycle notifications;
-- active-turn busy UX;
-- queue, steer, unqueue, and active-turn cancel controls;
-- agent-request opened/resolved projection frames;
-- pending permission reissue after `session/attach`;
-- segment tracking across `session/load` and observed ACP `sessionId` changes;
-- Rooms-enriched `session/attach` metadata;
-- current-segment vs full-lineage history shaping;
-- streamed replay markers;
-- optional JSONL replay persistence exposed by `--replay-store`.
-
-## Build
+## Build and run
 
 ```sh
-cargo build --workspace
+cargo build --release
+cargo run -p acp-spotter -- --agent-cmd 'cat' --host 127.0.0.1 --port 8765
 ```
 
-Binaries:
+Connect a client to `ws://127.0.0.1:8765/acp?mux=demo&peer_id=desktop`. Every client
+with the same `mux` id shares one agent process. The surface, the configuration file
+for named agents and the core's exact behaviour are in the [crate
+README](crates/acp-spotter/README.md). A copyable configuration is at
+[`docs/examples/agents.toml`](docs/examples/agents.toml).
 
-```text
-target/debug/acp-mux
-target/debug/rooms
-```
-
-Release build:
-
-```sh
-cargo build --workspace --release
-```
-
-## Run The Core Mux
-
-```sh
-cargo run -p acp-mux -- \
-  --agent-cmd 'cat' \
-  --host 127.0.0.1 \
-  --port 8765
-```
-
-Connect a client:
-
-```text
-ws://127.0.0.1:8765/acp?mux=demo&peer_id=desktop
-```
-
-Every subscriber with the same `mux=demo` shares the same upstream agent
-subprocess until the last subscriber leaves and the TTL expires.
-
-## Run Rooms
-
-```sh
-cargo run -p rooms -- \
-  --agent-cmd 'cat' \
-  --host 127.0.0.1 \
-  --port 8765
-```
-
-Connect a client:
-
-```text
-ws://127.0.0.1:8765/acp?room=demo&peer_id=desktop
-```
-
-Attach-aware Rooms clients usually connect with `replay=skip` and then send
-proxy-local `session/attach` to receive a shaped snapshot/history:
-
-```text
-ws://127.0.0.1:8765/acp?room=demo&peer_id=desktop&replay=skip
-```
-
-## Named Agents
-
-Instead of passing a raw `--agent-cmd`, register agents in a TOML config (shape
-mirrors Zed's `agent_servers`) and launch one by name:
-
-```toml
-# ~/.config/acp-mux/agents.toml   (override with --config <path>)
-[agents.claude]
-command = "npx"
-args = ["-y", "@agentclientprotocol/claude-agent-acp"]
-# env = { ANTHROPIC_API_KEY = "x" }        # optional; use a real value only in your private config
-
-[agents.gemini]
-command = "gemini"
-args = ["acp"]
-```
-
-```sh
-acp-mux --agent claude          # or: rooms --agent claude
-acp-mux --list-agents           # show configured agents
-```
-
-Default config path is `$XDG_CONFIG_HOME/acp-mux/agents.toml` (falling back to
-`~/.config/acp-mux/agents.toml`). `--agent` and `--agent-cmd` are mutually
-exclusive; `--agent-cmd` remains the raw escape hatch. A copyable example lives
-at [`docs/examples/agents.toml`](docs/examples/agents.toml).
+> **Not for an untrusted network yet.** Like acp-mux, this version authenticates no
+> client: anyone who reaches the port can drive the agent, which runs code. Bind it
+> to `127.0.0.1` until authenticated joins land.
 
 ## Tests
 
@@ -168,14 +67,7 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-## Documentation
-
-- [Core mux README](crates/acp-mux/README.md)
-- [Rooms README](crates/rooms/README.md)
-- [`rooms/*` namespace](docs/design/rooms-namespace.md)
-- [Rooms and segments](docs/design/rooms.md)
-- [Client contract examples](docs/examples/client-contract)
-
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE), which keeps acp-mux's copyright notice beside
+Spotter's.

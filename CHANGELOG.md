@@ -1,5 +1,22 @@
 # Changelog
 
+## Spotter 0.1.0 (unreleased)
+
+Spotter forks [acp-mux](https://github.com/lsaether/acp-mux) v0.1.3 (MIT, © 2026
+Logan Saether). The entries below this section are acp-mux's own history, kept as
+written.
+
+### Breaking
+
+- **Renamed.** The crate, library and binary are `acp-spotter` (lib `acp_spotter`).
+  The named-agent configuration moved to `$XDG_CONFIG_HOME/acp-spotter/agents.toml`
+  (or `~/.config/acp-spotter/agents.toml`). The wire protocol is unchanged: clients
+  still attach on `/acp?mux=<id>&peer_id=<id>`.
+- **Rooms removed.** The `rooms` crate and binary, the `rooms/*` namespace and its
+  client contract are not part of Spotter. Spotter's clients speak plain ACP, and
+  ACP v2 moves queueing and steering into the protocol. They remain in acp-mux.
+- **ROADMAP.md replaced** by [SPEC.md](SPEC.md) and the tickets in `tickets/`.
+
 ## Unreleased
 
 ### Breaking

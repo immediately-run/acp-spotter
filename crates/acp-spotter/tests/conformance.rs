@@ -1,6 +1,6 @@
 //! RFD-#533 conformance tests for the standalone core multiplexer.
 //!
-//! These spawn a real core `acp-mux` server (`acp_mux::server::router`),
+//! These spawn a real core `acp-spotter` server (`acp_spotter::server::router`),
 //! drive it over WebSocket using `tokio-tungstenite`, and use the
 //! `mock_acp_core` binary as the agent subprocess. Cargo sets
 //! `CARGO_BIN_EXE_mock_acp_core` automatically for integration tests under
@@ -16,9 +16,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use acp_mux::cli::{ClientToolPolicy, ReplayTurns};
-use acp_mux::mux::registry::{AgentCmd, MuxRegistry};
-use acp_mux::server::{AppState, router};
+use acp_spotter::cli::{ClientToolPolicy, ReplayTurns};
+use acp_spotter::mux::registry::{AgentCmd, MuxRegistry};
+use acp_spotter::server::{AppState, router};
 use futures::{SinkExt, StreamExt};
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message as ClientMsg;

@@ -5,7 +5,7 @@ use clap::{Parser, ValueEnum};
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "acp-mux",
+    name = "acp-spotter",
     version,
     about = "Standards-oriented ACP session multiplexer"
 )]
@@ -30,8 +30,8 @@ pub struct Cli {
     pub agent: Option<String>,
 
     /// Path to the agent config file (TOML). Defaults to
-    /// `$XDG_CONFIG_HOME/acp-mux/agents.toml` (or
-    /// `~/.config/acp-mux/agents.toml`).
+    /// `$XDG_CONFIG_HOME/acp-spotter/agents.toml` (or
+    /// `~/.config/acp-spotter/agents.toml`).
     #[arg(long, value_name = "PATH")]
     pub config: Option<PathBuf>,
 

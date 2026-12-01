@@ -279,7 +279,7 @@ mod tests {
     fn tempdir() -> PathBuf {
         let base = std::env::temp_dir();
         let suffix = format!(
-            "acp-mux-replay-test-{}-{}",
+            "acp-spotter-replay-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

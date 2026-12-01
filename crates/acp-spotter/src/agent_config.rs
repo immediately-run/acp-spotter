@@ -5,8 +5,8 @@
 //! instead of a raw `--agent-cmd "<command>"`. The shape mirrors Zed's
 //! `agent_servers` (command / args / env).
 //!
-//! Default location: `$XDG_CONFIG_HOME/acp-mux/agents.toml`, falling back to
-//! `$HOME/.config/acp-mux/agents.toml`. Override with `--config <path>`.
+//! Default location: `$XDG_CONFIG_HOME/acp-spotter/agents.toml`, falling back to
+//! `$HOME/.config/acp-spotter/agents.toml`. Override with `--config <path>`.
 //!
 //! ```toml
 //! [agents.claude]
@@ -99,13 +99,13 @@ fn default_config_path() -> Option<PathBuf> {
     if let Ok(dir) = std::env::var("XDG_CONFIG_HOME")
         && !dir.is_empty()
     {
-        return Some(PathBuf::from(dir).join("acp-mux").join("agents.toml"));
+        return Some(PathBuf::from(dir).join("acp-spotter").join("agents.toml"));
     }
     let home = std::env::var("HOME").ok().filter(|h| !h.is_empty())?;
     Some(
         PathBuf::from(home)
             .join(".config")
-            .join("acp-mux")
+            .join("acp-spotter")
             .join("agents.toml"),
     )
 }
@@ -235,7 +235,7 @@ bogus = true
 
     #[test]
     fn explicit_missing_config_is_an_error() {
-        let missing = std::env::temp_dir().join("acp-mux-no-such-config-12345.toml");
+        let missing = std::env::temp_dir().join("acp-spotter-no-such-config-12345.toml");
         let err = AgentConfig::load(Some(&missing)).unwrap_err();
         assert!(err.to_string().contains("read agent config"));
     }
@@ -269,7 +269,7 @@ bogus = true
 
     fn write_temp_config(contents: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
-            "acp-mux-agents-{}-{}.toml",
+            "acp-spotter-agents-{}-{}.toml",
             std::process::id(),
             // Monotonic-ish unique suffix without pulling in time/rand.
             COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),

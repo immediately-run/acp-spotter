@@ -1,4 +1,4 @@
-//! HTTP + WebSocket surface for the standalone ACP mux.
+//! HTTP + WebSocket surface for the standalone ACP multiplexer.
 
 use std::sync::Arc;
 

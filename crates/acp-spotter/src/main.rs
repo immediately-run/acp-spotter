@@ -1,9 +1,9 @@
 use std::net::SocketAddr;
 
-use acp_mux::agent_config;
-use acp_mux::cli;
-use acp_mux::mux::MuxRegistry;
-use acp_mux::server;
+use acp_spotter::agent_config;
+use acp_spotter::cli;
+use acp_spotter::mux::MuxRegistry;
+use acp_spotter::server;
 use anyhow::{Context, Result};
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
@@ -51,7 +51,7 @@ async fn main() -> Result<()> {
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .with_context(|| format!("bind {addr}"))?;
-    tracing::info!(%addr, "acp-mux listening");
+    tracing::info!(%addr, "acp-spotter listening");
 
     axum::serve(listener, app).await?;
     Ok(())

@@ -1,15 +1,15 @@
-# acp-mux
+# acp-spotter
 
-`acp-mux` is the provider-neutral core ACP multiplexer.
+`acp-spotter` is the provider-neutral core ACP multiplexer.
 
 It runs one stdio ACP agent process per mux id and exposes that process to one
 or more WebSocket subscribers. It only understands JSON-RPC envelopes, ACP
 method names needed for mux correctness, and proxy-local attach/detach methods.
-It does not implement Rooms collaboration UX.
+It does not implement acp-mux's Rooms collaboration UX, which Spotter does not carry.
 
 ## What It Does
 
-For each `?mux=<id>`, `acp-mux`:
+For each `?mux=<id>`, `acp-spotter`:
 
 1. Spawns one child process from `--agent-cmd`.
 2. Treats the child process as newline-delimited JSON-RPC over stdio.
@@ -29,13 +29,13 @@ For each `?mux=<id>`, `acp-mux`:
 The result is a plain 1-to-N mirror for ACP traffic:
 
 ```text
-ACP WebSocket clients  ->  acp-mux  ->  stdio ACP agent
+ACP WebSocket clients  ->  acp-spotter  ->  stdio ACP agent
                          one mux id     one child process
 ```
 
 ## What It Owns
 
-`acp-mux` owns these behaviors:
+`acp-spotter` owns these behaviors:
 
 - WebSocket accept/close handling.
 - Subscriber identity inside one mux, keyed by `peer_id`.
@@ -69,7 +69,7 @@ ACP WebSocket clients  ->  acp-mux  ->  stdio ACP agent
 
 ## What It Does Not Do
 
-`acp-mux` intentionally does not:
+`acp-spotter` intentionally does not:
 
 - emit `rooms/*` frames;
 - track Rooms rooms, turns, queues, controls, or segments;
@@ -82,8 +82,9 @@ ACP WebSocket clients  ->  acp-mux  ->  stdio ACP agent
 - perform authentication or authorization;
 - run a shell for `--agent-cmd`.
 
-The Rooms crate builds those collaboration features as an extension on top of
-this core.
+In acp-mux, the Rooms crate builds collaboration features as an extension on
+top of this core; Spotter does not carry it. What Spotter adds is in
+[SPEC.md](../../SPEC.md).
 
 ## HTTP And WebSocket Surface
 
@@ -276,8 +277,9 @@ The core does not interpret `ext_tag`. Rooms uses it as a segment id.
 | `N > 0` | Accepted and currently treated as unbounded with a warning. |
 
 The core library has replay-store types and registry plumbing, but the
-standalone `acp-mux` binary does not currently expose a `--replay-store` flag.
-The `rooms` binary does expose replay persistence.
+standalone `acp-spotter` binary does not currently expose a `--replay-store` flag.
+(acp-mux's `rooms` binary exposed it; Spotter's journal, in [SPEC.md](../../SPEC.md),
+takes its place.)
 
 ## Request Routing
 
@@ -339,7 +341,7 @@ those requests. Use it only for diagnostics.
 ## CLI
 
 ```sh
-acp-mux \
+acp-spotter \
   --agent-cmd 'cat' \
   --host 127.0.0.1 \
   --port 8765
@@ -358,7 +360,7 @@ Flags:
 | `--log-level` | `info` | Logging level. `RUST_LOG` takes precedence. |
 
 `--agent-cmd` is split on whitespace and is not run through a shell. Put
-environment variables on the `acp-mux` process itself.
+environment variables on the `acp-spotter` process itself.
 
 ## Library Extension Seam
 
@@ -398,7 +400,7 @@ The default `NoopExtension` preserves pure core behavior.
 Using `cat` as an echo agent:
 
 ```sh
-cargo run -p acp-mux -- --agent-cmd 'cat'
+cargo run -p acp-spotter -- --agent-cmd 'cat'
 ```
 
 Connect:
@@ -417,20 +419,7 @@ Because `cat` echoes stdin, the mux receives the same frame back as an agent
 request/notification/response depending on the JSON-RPC shape. This is useful
 for transport smoke tests, not for ACP semantic tests.
 
-## Relationship To Rooms
+## Relationship To acp-mux
 
-Rooms is a separate crate that composes this core via `MuxExtension`.
-
-Use `rooms` when you want:
-
-- `?room=` URLs;
-- `rooms/*` collaboration frames;
-- turn lifecycle;
-- queue/steer/cancel controls;
-- segment lineage;
-- Rooms-enriched attach snapshots;
-- streamed backfill;
-- `--replay-store` from the binary.
-
-Use `acp-mux` when you want the smallest provider-neutral ACP multiplexer and
-no Rooms wire extension.
+This crate is acp-mux's core crate, renamed. acp-mux's Rooms crate composed it
+through `MuxExtension`; Spotter keeps the extension interface and drops Rooms.

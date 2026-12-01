@@ -1230,7 +1230,7 @@ fn build_client_tool_blocked_response(id: Id, method: &str) -> Vec<u8> {
         result: None,
         error: Some(JsonRpcError {
             code: CLIENT_TOOL_BLOCKED_ERROR_CODE,
-            message: format!("client tool request blocked by acp-mux policy: {method}"),
+            message: format!("client tool request blocked by acp-spotter policy: {method}"),
             data: Some(json!({
                 "reason": "client_tool_blocked",
                 "method": method,

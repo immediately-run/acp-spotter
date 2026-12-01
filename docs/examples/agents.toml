@@ -1,11 +1,11 @@
-# Example acp-mux / rooms agent config.
+# Example acp-spotter agent config.
 #
-# Default location: $XDG_CONFIG_HOME/acp-mux/agents.toml
-#                   (or ~/.config/acp-mux/agents.toml)
+# Default location: $XDG_CONFIG_HOME/acp-spotter/agents.toml
+#                   (or ~/.config/acp-spotter/agents.toml)
 # Override with --config <path>.
 #
-# Launch a named agent with:  acp-mux --agent claude   (or: rooms --agent claude)
-# List configured agents with: acp-mux --list-agents
+# Launch a named agent with:  acp-spotter --agent claude
+# List configured agents with: acp-spotter --list-agents
 #
 # Each [agents.<name>] mirrors Zed's agent_servers shape: command + args + env.
 # `env` is optional and is layered on top of the inherited process environment
