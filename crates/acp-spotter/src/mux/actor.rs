@@ -46,6 +46,9 @@ const QUEUE_PER_SESSION: usize = 32;
 const ERR_NOT_PERMITTED_DRAIN: i64 = crate::wire::ERR_NOT_PERMITTED;
 /// What a queued prompt's author is told, and what announces an input to the others (R-SPT-8).
 const QUEUED_METHOD: &str = "_spotter/queued";
+const RESOLVED_METHOD: &str = "_spotter/request_resolved";
+const SPOTTER_ATTACH: &str = "_spotter/attach";
+const SPOTTER_DETACH: &str = "_spotter/detach";
 const INPUT_METHOD: &str = "_spotter/input";
 /// JSON-RPC's request-cancelled code, for a waiting prompt its author withdraws.
 const REQUEST_CANCELLED: i64 = -32800;
@@ -122,8 +125,29 @@ impl MuxHandle {
     }
 }
 
+/// How the agent's permission requests are offered and, unanswered, settled (SPEC R-SPT-10,
+/// R-SPT-12).
+#[derive(Debug, Clone)]
+pub struct PermissionPolicy {
+    /// Answer every request with the default at once, offering it to no one (a view-only mux).
+    pub view_only: bool,
+    /// How long a request waits with no eligible client connected before the default answers it.
+    pub wait: Duration,
+}
+
+impl Default for PermissionPolicy {
+    fn default() -> Self {
+        Self {
+            view_only: false,
+            wait: Duration::from_secs(600),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct MuxOptions {
+    /// Who is offered the agent's permission requests, and the default (SPEC R-SPT-12).
+    pub permissions: PermissionPolicy,
     /// The journal (SPEC §7): every message in and out, recorded once, in launcher mode.
     pub journal: Option<Journal>,
     /// What is masked before anything leaves (SPEC R-SPT-14; [SPT-5](../../../../tickets/SPT-5.md)).
@@ -200,6 +224,9 @@ pub struct MuxCore {
     draining: bool,
     /// Prompts waiting behind the one in flight, in arrival order (SPEC R-SPT-13).
     queue: VecDeque<(String, IncomingRequest)>,
+    permissions: PermissionPolicy,
+    /// Since when permission requests have been pending with no eligible client connected.
+    unattended_since: Option<Instant>,
 }
 
 struct Mux {
@@ -241,6 +268,8 @@ impl MuxCore {
             pending_permissions: Vec::new(),
             draining: false,
             queue: VecDeque::new(),
+            permissions: options.permissions.clone(),
+            unattended_since: None,
             agent_outbox: Vec::new(),
             self_tx,
         }
@@ -304,6 +333,16 @@ impl MuxCore {
                     tracing::debug!(%peer_id, "newcomer dropped during replay");
                     break;
                 }
+            }
+        }
+        // A newcomer the table allows to answer is offered the requests still pending (SPEC
+        // R-SPT-16, R-SPT-32).
+        if let Some(sub) = self.subscribers.get(&peer_id)
+            && eligible_for_permissions(&peer_id, sub)
+            && !self.permissions.view_only
+        {
+            for (_, frame) in &self.pending_permissions {
+                let _ = sub.outbound.send(OutMsg::Frame(frame.clone()));
             }
         }
         Ok(())
@@ -457,7 +496,28 @@ impl MuxCore {
                     ext.on_subscriber_notification(&mut MuxCtx::new(self), peer_id, &notif);
                 if matches!(disposition, NotifyDisposition::Passthrough) {
                     self.send_to_agent(bytes, Some(peer_id));
+                    // ACP v1 has the client answer its pending permission requests cancelled
+                    // when it cancels the turn; the server is that client (SPEC R-SPT-12).
                     if notif.method == "session/cancel" {
+                        let session = notif
+                            .params
+                            .as_ref()
+                            .and_then(|p| p.get("sessionId"))
+                            .cloned();
+                        let of_session: Vec<Id> = self
+                            .pending_permissions
+                            .iter()
+                            .filter(|(_, b)| {
+                                serde_json::from_slice::<Value>(b)
+                                    .ok()
+                                    .and_then(|v| v["params"].get("sessionId").cloned())
+                                    == session
+                            })
+                            .map(|(id, _)| id.clone())
+                            .collect();
+                        for id in of_session {
+                            self.settle_permission(&id, cancelled_outcome(), "cancelled");
+                        }
                         self.announce_input(
                             peer_id,
                             "session/cancel",
@@ -552,6 +612,12 @@ impl MuxCore {
                     "session/request_permission",
                     json!({"id": resp.id, "result": resp.result}),
                 );
+                self.tell_resolved(
+                    Some(peer_id),
+                    &resp.id,
+                    resp.result.as_ref().unwrap_or(&Value::Null),
+                    "answered",
+                );
                 self.send_to_agent(bytes, Some(peer_id));
             }
             Some(false) => {
@@ -577,13 +643,35 @@ impl MuxCore {
         peer_id: &str,
         mut req: IncomingRequest,
     ) {
+        let governed = self
+            .subscribers
+            .get(peer_id)
+            .is_some_and(|s| s.authority.is_some());
         match req.method.as_str() {
-            attach::METHOD_ATTACH => {
+            // `_spotter/attach` is Spotter's name for acp-mux's draft `session/attach` (SPEC R-SPT-12).
+            attach::METHOD_ATTACH | SPOTTER_ATTACH => {
+                let after_message = req.params.as_ref().and_then(|p| p.get("historyPolicy"))
+                    == Some(&json!("after_message"));
+                if after_message && governed {
+                    self.send_error_response(
+                        peer_id,
+                        req.id,
+                        crate::authority::NOT_IN_SCOPE,
+                        "historyPolicy after_message is not supported",
+                    );
+                    return;
+                }
                 self.handle_attach_request(ext, peer_id, req);
                 return;
             }
-            attach::METHOD_DETACH => {
+            attach::METHOD_DETACH | SPOTTER_DETACH => {
                 self.handle_detach_request(ext, peer_id, req);
+                return;
+            }
+            // One agent session is shared: a client's load or resume is answered by the server,
+            // never forwarded, or it would replay the whole history to everyone (SPEC R-SPT-12).
+            "session/load" | "session/resume" if governed => {
+                self.answer_load(peer_id, req);
                 return;
             }
             "initialize" => {
@@ -682,6 +770,48 @@ impl MuxCore {
             self.announce_input(peer_id, &req.method, json!({"params": req.params}));
         }
         ext.on_request_forwarded(&mut MuxCtx::new(self), peer_id, mux_id, &req);
+    }
+
+    /// `session/load` (the history so far, then the answer) or `session/resume` (the answer
+    /// alone), for the live session only, from the server's own state.
+    fn answer_load(&mut self, peer_id: &str, req: IncomingRequest) {
+        let asked = req
+            .params
+            .as_ref()
+            .and_then(|p| p.get("sessionId"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let live = self.canonical_session_id.clone();
+        if asked.is_none() || asked != live {
+            self.send_error_response(
+                peer_id,
+                req.id,
+                attach::ATTACH_ERR_NOT_FOUND,
+                "session not found",
+            );
+            return;
+        }
+        if req.method == "session/load" {
+            let frames: Vec<Bytes> = self
+                .replay_log
+                .iter()
+                .flatten()
+                .filter(|e| {
+                    serde_json::from_slice::<Value>(&e.frame)
+                        .is_ok_and(|v| v["method"] == "session/update")
+                })
+                .map(|e| e.frame.clone())
+                .collect();
+            for frame in frames {
+                self.send_to(peer_id, frame);
+            }
+        }
+        // The answer carries what `session/new` did (modes, configuration), not its id.
+        let mut result = self.session_new_cache.clone().unwrap_or_else(|| json!({}));
+        if let Some(obj) = result.as_object_mut() {
+            obj.remove("sessionId");
+        }
+        self.send_result_response(peer_id, req.id, result);
     }
 
     /// The author of an input, as clients see it: the journal's `by` (SPEC R-SPT-8).
@@ -888,19 +1018,13 @@ impl MuxCore {
             );
         }
         self.journal(kind::NOTE, None, None, json!({"note": "draining"}), true);
-        for (id, _) in std::mem::take(&mut self.pending_permissions) {
-            if let Some(state) = self.agent_pending.get_mut(&id) {
-                *state = AgentReqState::Consumed;
-            }
-            let answer = json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": {"outcome": "cancelled"}}});
-            self.journal(
-                kind::PERM_RESOLVED,
-                None,
-                None,
-                json!({"id": answer["id"], "result": answer["result"], "drain": true}),
-                true,
-            );
-            self.send_to_agent(answer.to_string().into_bytes(), None);
+        let ids: Vec<Id> = self
+            .pending_permissions
+            .iter()
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ids {
+            self.settle_permission(&id, cancelled_outcome(), "drain");
         }
         if self.prompt_in_flight.is_some()
             && let Some(session) = self.canonical_session_id.clone()
@@ -976,9 +1100,82 @@ impl MuxCore {
         if req.method == "session/request_permission" {
             self.pending_permissions
                 .push((req.id.clone(), bytes.clone()));
+            ext.on_agent_request(&mut MuxCtx::new(self), &req.id, &req);
+            // A view-only mux answers by the default at once and offers it to no one (R-SPT-10).
+            if self.permissions.view_only {
+                self.settle_permission(&req.id, default_outcome(&bytes), "view-only");
+                return;
+            }
+            // Offered only to whom the table says (R-SPT-32).
+            let eligible: Vec<String> = self
+                .subscribers
+                .iter()
+                .filter(|(peer, sub)| eligible_for_permissions(peer, sub))
+                .map(|(peer, _)| peer.clone())
+                .collect();
+            for peer in eligible {
+                self.send_to(&peer, bytes.clone());
+            }
+            return;
         }
         ext.on_agent_request(&mut MuxCtx::new(self), &req.id, &req);
         self.fanout(bytes);
+    }
+
+    /// Answer a pending permission request on the server's own account: the default, a cancel,
+    /// a drain. The agent gets one answer, the journal records it, and every client is told.
+    fn settle_permission(&mut self, id: &Id, result: Value, why: &str) {
+        match self.agent_pending.get_mut(id) {
+            Some(state @ AgentReqState::InFlight) => *state = AgentReqState::Consumed,
+            _ => return,
+        }
+        self.pending_permissions
+            .retain(|(pending, _)| pending != id);
+        self.journal(
+            kind::PERM_RESOLVED,
+            None,
+            None,
+            json!({"id": id, "result": result, "by": why, "drain": why == "drain"}),
+            true,
+        );
+        let answer = json!({"jsonrpc": "2.0", "id": id, "result": result});
+        self.send_to_agent(answer.to_string().into_bytes(), None);
+        self.tell_resolved(None, id, &result, why);
+    }
+
+    /// `_spotter/request_resolved` to every client but the one who answered (SPEC R-SPT-12).
+    fn tell_resolved(&self, answered_by: Option<&str>, id: &Id, result: &Value, why: &str) {
+        let by = match answered_by {
+            Some(peer) => self.author_of(peer),
+            None => json!({"class": "spotter", "reason": why}),
+        };
+        let note = json!({"jsonrpc": "2.0", "method": RESOLVED_METHOD,
+            "params": {"id": id, "by": by, "outcome": result.get("outcome")}});
+        self.send_to_others(answered_by.unwrap_or(""), &note);
+    }
+
+    /// Settle with the default every permission request that has waited `permissions.wait` with
+    /// no eligible client connected (SPEC R-SPT-12). Returns when to look again.
+    pub(crate) fn tick_unattended(&mut self, now: Instant) -> Option<Instant> {
+        let attended = self
+            .subscribers
+            .iter()
+            .any(|(peer, sub)| eligible_for_permissions(peer, sub));
+        if self.pending_permissions.is_empty() || attended {
+            self.unattended_since = None;
+            return None;
+        }
+        let since = *self.unattended_since.get_or_insert(now);
+        let due = since + self.permissions.wait;
+        if now < due {
+            return Some(due);
+        }
+        let pending: Vec<(Id, Bytes)> = self.pending_permissions.clone();
+        for (id, bytes) in pending {
+            self.settle_permission(&id, default_outcome(&bytes), "unattended");
+        }
+        self.unattended_since = None;
+        None
     }
 
     fn handle_agent_cancel(
@@ -1486,8 +1683,17 @@ async fn run_mux(
         let release_at = mux.core.masker.next_deadline();
         let release_sleep = sleep_until(release_at.map_or(parked_deadline, Instant::from_std));
         let drain_sleep = sleep_until(drain.as_ref().map_or(parked_deadline, |(d, _)| *d));
+        let unattended_at = mux.core.tick_unattended(Instant::now());
+        if !mux.core.agent_outbox.is_empty()
+            && let Err(err) = drain_agent_outbox(&mut mux.core, &mut agent).await
+        {
+            tracing::error!(mux = %mux.core.mux_id, error = %err, "agent stdin write failed");
+            return;
+        }
+        let unattended_sleep = sleep_until(unattended_at.unwrap_or(parked_deadline));
 
         tokio::select! {
+            _ = unattended_sleep, if unattended_at.is_some() => {}
             _ = drain_sleep, if drain.is_some() => {
                 tracing::warn!(mux = %mux.core.mux_id, "drain deadline reached with a prompt in flight");
             }
@@ -1775,6 +1981,37 @@ fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
     (year, month as u32, day as u32)
 }
 
+/// Whether a client is offered the agent's permission requests (SPEC R-SPT-32): a steer person
+/// or the operator; in the spawn mode, any client but the server's own launch client.
+fn eligible_for_permissions(peer: &str, sub: &Subscriber) -> bool {
+    match &sub.authority {
+        Some(who) => who.steers(),
+        None => peer != crate::launcher::LAUNCH_PEER_ID,
+    }
+}
+
+fn cancelled_outcome() -> Value {
+    json!({"outcome": {"outcome": "cancelled"}})
+}
+
+/// The configured default answer: reject (SPEC R-SPT-12), the request's first `reject_once`
+/// option, else its first `reject_always`; a request offering no reject is cancelled.
+fn default_outcome(request: &[u8]) -> Value {
+    let req: Value = serde_json::from_slice(request).unwrap_or(Value::Null);
+    let options = req["params"]["options"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    ["reject_once", "reject_always"]
+        .iter()
+        .find_map(|kind| options.iter().find(|o| o["kind"] == *kind))
+        .and_then(|o| o.get("optionId").cloned())
+        .map_or_else(
+            cancelled_outcome,
+            |id| json!({"outcome": {"outcome": "selected", "optionId": id}}),
+        )
+}
+
 /// A message's `params.sessionId`, if it names one.
 fn session_id_of(m: &Value) -> Option<String> {
     m.get("params")
@@ -1793,6 +2030,7 @@ mod tests {
             MuxCore::new(
                 "mux1".to_string(),
                 MuxOptions {
+                    permissions: PermissionPolicy::default(),
                     journal: None,
                     mask: Arc::new(MaskList::default()),
                     replay_policy: ReplayTurns::Unbounded,
@@ -1835,6 +2073,7 @@ mod tests {
                 agent,
                 "mux1".to_string(),
                 MuxOptions {
+                    permissions: PermissionPolicy::default(),
                     journal: None,
                     mask: Arc::new(MaskList::default()),
                     replay_policy: ReplayTurns::Unbounded,
@@ -2090,6 +2329,175 @@ mod tests {
         (sub.with_authority(Arc::new(who)), rx)
     }
 
+    const PERM: &[u8] = br#"{"jsonrpc":"2.0","id":"perm-1","method":"session/request_permission","params":{"sessionId":"s1","options":[{"optionId":"yes","kind":"allow_once","name":"Yes"},{"optionId":"no","kind":"reject_once","name":"No"}]}}"#;
+
+    /// Every frame `rx` holds now, as JSON.
+    fn drain_rx(rx: &mut mpsc::UnboundedReceiver<OutMsg>) -> Vec<Value> {
+        let mut out = Vec::new();
+        while let Ok(OutMsg::Frame(b)) = rx.try_recv() {
+            out.push(serde_json::from_slice(&b).unwrap());
+        }
+        out
+    }
+
+    fn outbox_json(inner: &mut MuxCore) -> Vec<Value> {
+        std::mem::take(&mut inner.agent_outbox)
+            .iter()
+            .map(|b| serde_json::from_slice(b).unwrap())
+            .collect()
+    }
+
+    /// SPEC R-SPT-12: the first eligible answer wins; the agent gets one; the others are told.
+    #[test]
+    fn two_steer_clients_answering_at_once_resolve_it_once() {
+        let (mut inner, mut ext) = test_core();
+        let (a, mut rx_a) = governed("a", crate::authority::Mode::Steer);
+        let (b, mut rx_b) = governed("b", crate::authority::Mode::Steer);
+        inner.attach(&mut *ext, a).unwrap();
+        inner.attach(&mut *ext, b).unwrap();
+        inner.handle_agent_line(&mut *ext, PERM.to_vec());
+        assert_eq!(drain_rx(&mut rx_a)[0]["id"], "perm-1");
+        assert_eq!(drain_rx(&mut rx_b)[0]["id"], "perm-1");
+        let answer = |opt: &str| {
+            format!(r#"{{"jsonrpc":"2.0","id":"perm-1","result":{{"outcome":{{"outcome":"selected","optionId":"{opt}"}}}}}}"#).into_bytes()
+        };
+        inner.handle_inbound(&mut *ext, "a", answer("yes"));
+        inner.handle_inbound(&mut *ext, "b", answer("no"));
+        let sent = outbox_json(&mut inner);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0]["result"]["outcome"]["optionId"], "yes");
+        let told = drain_rx(&mut rx_b);
+        let resolved = told
+            .iter()
+            .find(|v| v["method"] == RESOLVED_METHOD)
+            .expect("b is told");
+        assert_eq!(resolved["params"]["by"]["sub"], "a");
+        assert_eq!(resolved["params"]["outcome"]["optionId"], "yes");
+    }
+
+    /// A cancel the server forwards answers the session's pending requests `cancelled`.
+    #[test]
+    fn a_cancel_answers_pending_requests_cancelled() {
+        let (mut inner, mut ext) = test_core();
+        let (a, mut rx_a) = governed("a", crate::authority::Mode::Steer);
+        inner.attach(&mut *ext, a).unwrap();
+        inner.handle_agent_line(&mut *ext, PERM.to_vec());
+        drain_rx(&mut rx_a);
+        inner.handle_inbound(
+            &mut *ext,
+            "a",
+            br#"{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"s1"}}"#.to_vec(),
+        );
+        let sent = outbox_json(&mut inner);
+        assert_eq!(sent[0]["method"], "session/cancel");
+        assert_eq!(sent[1]["id"], "perm-1");
+        assert_eq!(sent[1]["result"]["outcome"]["outcome"], "cancelled");
+        assert!(inner.pending_permissions.is_empty());
+    }
+
+    /// With nobody eligible connected, the default (reject) answers once the wait has passed;
+    /// a view client is told but never offered the request.
+    #[test]
+    fn with_nobody_eligible_the_default_answers_after_the_wait() {
+        let (mut inner, mut ext) = test_core();
+        inner.permissions.wait = Duration::from_secs(60);
+        let (v, mut rx_v) = governed("v", crate::authority::Mode::View);
+        inner.attach(&mut *ext, v).unwrap();
+        inner.handle_agent_line(&mut *ext, PERM.to_vec());
+        assert!(drain_rx(&mut rx_v).is_empty());
+        let t0 = Instant::now();
+        let due = inner.tick_unattended(t0).expect("a deadline");
+        assert_eq!(due, t0 + Duration::from_secs(60));
+        assert!(outbox_json(&mut inner).is_empty(), "not before the wait");
+        inner.tick_unattended(t0 + Duration::from_secs(61));
+        let sent = outbox_json(&mut inner);
+        assert_eq!(sent[0]["result"]["outcome"]["optionId"], "no");
+        assert!(
+            drain_rx(&mut rx_v)
+                .iter()
+                .any(|f| f["method"] == RESOLVED_METHOD)
+        );
+    }
+
+    /// SPEC R-SPT-10: on a view-only mux the default answers at once, offered to no one.
+    #[test]
+    fn a_view_only_mux_answers_by_the_default_at_once() {
+        let (mut inner, mut ext) = test_core();
+        inner.permissions.view_only = true;
+        let (a, mut rx_a) = governed("a", crate::authority::Mode::Steer);
+        inner.attach(&mut *ext, a).unwrap();
+        inner.handle_agent_line(&mut *ext, PERM.to_vec());
+        let sent = outbox_json(&mut inner);
+        assert_eq!(sent[0]["result"]["outcome"]["optionId"], "no");
+        assert!(
+            drain_rx(&mut rx_a)
+                .iter()
+                .all(|f| f["method"] != "session/request_permission")
+        );
+    }
+
+    /// A steer client joining later is offered what is still pending.
+    #[test]
+    fn a_newcomer_is_offered_what_is_pending() {
+        let (mut inner, mut ext) = test_core();
+        inner.handle_agent_line(&mut *ext, PERM.to_vec());
+        let (late, mut rx) = governed("late", crate::authority::Mode::Steer);
+        inner.attach(&mut *ext, late).unwrap();
+        assert!(drain_rx(&mut rx).iter().any(|f| f["id"] == "perm-1"));
+    }
+
+    /// SPEC R-SPT-12: a client's session/load is answered by the server, never forwarded.
+    #[test]
+    fn session_load_is_answered_by_the_server() {
+        let (mut inner, mut ext) = test_core();
+        inner.canonical_session_id = Some("s1".to_string());
+        let (a, mut rx) = governed("a", crate::authority::Mode::View);
+        inner.attach(&mut *ext, a).unwrap();
+        inner.handle_agent_line(
+            &mut *ext,
+            br#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"so far"}}}}"#.to_vec(),
+        );
+        drain_rx(&mut rx);
+        inner.handle_inbound(
+            &mut *ext,
+            "a",
+            br#"{"jsonrpc":"2.0","id":3,"method":"session/load","params":{"sessionId":"s1","cwd":"/","mcpServers":[]}}"#.to_vec(),
+        );
+        assert!(inner.agent_outbox.is_empty(), "never forwarded");
+        let got = drain_rx(&mut rx);
+        assert_eq!(got[0]["params"]["update"]["content"]["text"], "so far");
+        assert_eq!(got.last().unwrap()["id"], 3);
+        assert!(got.last().unwrap().get("result").is_some());
+        inner.handle_inbound(
+            &mut *ext,
+            "a",
+            br#"{"jsonrpc":"2.0","id":4,"method":"session/resume","params":{"sessionId":"other"}}"#
+                .to_vec(),
+        );
+        let got = drain_rx(&mut rx);
+        assert_eq!(got[0]["error"]["code"], attach::ATTACH_ERR_NOT_FOUND);
+    }
+
+    #[test]
+    fn spotter_attach_is_an_alias_and_after_message_is_refused() {
+        let (mut inner, mut ext) = test_core();
+        let (a, mut rx) = governed("a", crate::authority::Mode::View);
+        inner.attach(&mut *ext, a).unwrap();
+        inner.handle_inbound(
+            &mut *ext,
+            "a",
+            br#"{"jsonrpc":"2.0","id":1,"method":"_spotter/attach","params":{"historyPolicy":"none"}}"#.to_vec(),
+        );
+        inner.handle_inbound(
+            &mut *ext,
+            "a",
+            br#"{"jsonrpc":"2.0","id":2,"method":"session/attach","params":{"historyPolicy":"after_message","afterMessageId":"m"}}"#.to_vec(),
+        );
+        let got = drain_rx(&mut rx);
+        assert!(got[0].get("result").is_some(), "{got:?}");
+        assert_eq!(got[1]["error"]["code"], crate::authority::NOT_IN_SCOPE);
+    }
+
     #[test]
     fn a_view_client_reaches_the_agent_with_nothing() {
         let (mut inner, mut ext) = test_core();
@@ -2099,7 +2507,10 @@ mod tests {
             &mut *ext,
             br#"{"jsonrpc":"2.0","id":"perm-1","method":"session/request_permission","params":{"sessionId":"s1","options":[]}}"#.to_vec(),
         );
-        let _ = recv_json(&mut rx);
+        assert!(
+            rx.try_recv().is_err(),
+            "a view client is not offered the request"
+        );
         for line in [
             &br#"{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"s1"}}"#[..],
             br#"{"jsonrpc":"2.0","id":"perm-1","result":{"outcome":{"outcome":"selected","optionId":"allow_always"}}}"#,

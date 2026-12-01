@@ -153,3 +153,26 @@ to the agent at a time.
 32 per session; past that a prompt is refused `-32001`. Its author withdraws a waiting prompt with
 `$/cancel_request` `{"requestId": <its id>}`, answered `-32800`; an author's waiting prompts are
 dropped when its connection closes, and every waiting prompt is refused `-33001` at `drain`.
+
+## Permission requests, to clients
+
+SPEC R-SPT-10, R-SPT-12 and R-SPT-32; built by [SPT-13](../tickets/SPT-13.md). The agent's
+`session/request_permission` is offered only to the clients that may answer it: steer persons and
+the operator, and in the spawn mode every client but the launch's own. A client the table allows
+that joins later is offered what is still pending. The first answer wins; the agent gets that one
+and no other, and every other client gets:
+
+```json
+{"jsonrpc":"2.0","method":"_spotter/request_resolved","params":{"id":"…","by":{…},"outcome":{…}}}
+```
+
+`by` is the answerer's author (`{"class","sub","conn"}`), or `{"class":"spotter","reason":…}` when
+the server answered: `cancelled` (a `session/cancel` it forwarded, as ACP v1 asks of a client),
+`unattended` (no eligible client connected for `permission_wait_s`, default 600, then the default:
+the request's first `reject_once` option), `view-only` (a `view_only` mux answers by the default at
+once and offers the request to no one) or `drain`.
+
+`session/load` and `session/resume` from a person or the operator are answered by the server for
+the live session: `load` replays the session's updates to that client first; another session id
+is answered `-32002`. `_spotter/attach` and `_spotter/detach` are acp-mux's `session/attach` and
+`session/detach`; `historyPolicy` `after_message` is refused `-33004`.

@@ -484,6 +484,10 @@ impl Launcher {
                 pending.cwd.clone(),
                 mask,
                 Some(self.journal.clone()),
+                crate::mux::PermissionPolicy {
+                    view_only: self.config.view_only,
+                    wait: Duration::from_secs(self.config.permission_wait_s),
+                },
             )
             .await
         {
