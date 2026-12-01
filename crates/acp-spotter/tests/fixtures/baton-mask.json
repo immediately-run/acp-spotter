@@ -1,0 +1,83 @@
+{
+  "source": "immediately-run/baton test/unit/mask.test.ts at 699905e4: R-BTN-144 classes 5 and 6 over one whole string (maskSecrets). Vendored for Spotter's SPT-5; Baton's file is the source, edit it there first.",
+  "prefixes": [
+    "brt_",
+    "bak_",
+    "bmcp_",
+    "bps_",
+    "bds_",
+    "bmo_",
+    "bmr_",
+    "bor_"
+  ],
+  "cases": [
+    {
+      "in": "x brt_abc-DEF_9 y",
+      "out": "x *** y"
+    },
+    {
+      "in": "x bak_0123456789abcdef_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa y",
+      "out": "x *** y"
+    },
+    {
+      "in": "x bmcp_xyz y",
+      "out": "x *** y"
+    },
+    {
+      "in": "x bps_0123456789abcdef_secret y",
+      "out": "x *** y"
+    },
+    {
+      "in": "x bds_0123456789abcdef_secret y",
+      "out": "x *** y"
+    },
+    {
+      "in": "x bmo_client y",
+      "out": "x *** y"
+    },
+    {
+      "in": "x bmr_refresh-1_2 y",
+      "out": "x *** y"
+    },
+    {
+      "in": "x bor_resource y",
+      "out": "x *** y"
+    },
+    {
+      "in": "key:\n-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n-----END OPENSSH PRIVATE KEY-----\ndone",
+      "out": "key:\n***\n***\n***\ndone"
+    },
+    {
+      "in": "key: -----BEGIN RSA PRIVATE KEY-----\nMIIE",
+      "out": "key: ***\n***"
+    },
+    {
+      "in": "a\nBEGIN -----BEGIN RSA PRIVATE KEY----- x\nMIIE\n-----END RSA PRIVATE KEY-----\nafter",
+      "out": "a\nBEGIN ***\n***\n***\nafter"
+    },
+    {
+      "in": "xbps_left",
+      "out": "xbps_left"
+    },
+    {
+      "in": "abrt_y",
+      "out": "abrt_y"
+    },
+    {
+      "in": "bring_",
+      "out": "bring_"
+    },
+    {
+      "in": "bbrt_",
+      "out": "bbrt_"
+    },
+    {
+      "in": "a bps ",
+      "out": "a bps "
+    },
+    {
+      "in": "-----BEGIN CERTIFICATE-----",
+      "out": "-----BEGIN CERTIFICATE-----"
+    }
+  ]
+}

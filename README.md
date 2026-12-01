@@ -34,8 +34,8 @@ See [SPEC.md](SPEC.md) for the rules and their status. In short:
   author and mode, deny by default.
 - **Attribution by transport.** The runner, a person and a local process each arrive
   on their own transport, and the journal records which.
-- **Masking before fan-out.** Secret values and patterns are masked as one stream
-  per session, before any client, replay or journal sees them.
+- **Masking before fan-out** (built, SPT-5). Secret values and patterns are masked as
+  one stream per session, before any client, replay or journal sees them.
 - **The journal.** An ordered, hash-chained record of every message in and out,
   in create-only segments, that a host follows with `acp-spotter follow` and resumes
   from any sequence number.

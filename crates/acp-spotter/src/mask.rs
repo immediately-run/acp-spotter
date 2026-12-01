@@ -1,0 +1,688 @@
+//! Masking before anything leaves the server: every string an agent's message carries to a
+//! client, a replay or the journal ([SPT-5](../../../tickets/SPT-5.md); SPEC R-SPT-14, R-SPT-15).
+//!
+//! Masking catches accidents. It does not stop an agent that means to leak: an agent can encode a
+//! value first. What it catches: the configured literals and their base64 and URL-encoded forms;
+//! bearer tokens by their configured prefixes; private-key blocks. A match becomes `***`.
+//!
+//! The chunk updates of one kind in one session form one text stream, masked as a stream so a
+//! secret split across chunks is still caught; every other string is masked whole.
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use aho_corasick::{AhoCorasick, MatchKind};
+use base64::Engine;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
+use regex::Regex;
+use serde_json::{Value, json};
+
+use crate::jsonrpc::{Incoming, IncomingNotification, JsonRpcVersion};
+
+pub const MASK: &str = "***";
+/// A bearer token is its prefix and at most this many token characters (SPEC R-SPT-14).
+pub const BEARER_MAX: usize = 256;
+/// An open private-key block is held at most this long before it is masked whole.
+pub const KEY_HOLD: usize = 16 * 1024;
+/// Held stream bytes are released at most this long after they arrived.
+pub const RELEASE_AFTER: Duration = Duration::from_millis(250);
+
+/// Keys whose values identify, and are never masked (SPEC R-SPT-14).
+const ID_FIELDS: &[&str] = &["sessionId", "toolCallId", "messageId", "optionId"];
+/// The chunk updates that form a text stream.
+const STREAM_KINDS: &[&str] = &[
+    "agent_message_chunk",
+    "agent_thought_chunk",
+    "user_message_chunk",
+];
+
+/// What is masked: the list and the patterns, fixed for a session.
+pub struct MaskList {
+    literals: Option<AhoCorasick>,
+    longest_literal: usize,
+    prefixes: Option<AhoCorasick>,
+    longest_prefix: usize,
+    key_begin: Regex,
+    key_end: Regex,
+}
+
+/// Counts only: the list holds secrets, and a `Debug` print must never show one.
+impl std::fmt::Debug for MaskList {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MaskList")
+            .field(
+                "literals",
+                &self.literals.as_ref().map_or(0, |a| a.patterns_len()),
+            )
+            .field(
+                "prefixes",
+                &self.prefixes.as_ref().map_or(0, |a| a.patterns_len()),
+            )
+            .finish()
+    }
+}
+
+impl Default for MaskList {
+    fn default() -> Self {
+        Self::new(&[], &[])
+    }
+}
+
+impl MaskList {
+    /// `literals` are secret values (each at least 8 bytes; shorter ones are refused upstream,
+    /// by the configuration, and skipped here); `prefixes` bearer-token prefixes.
+    pub fn new(literals: &[String], prefixes: &[String]) -> Self {
+        let mut all: Vec<String> = Vec::new();
+        for literal in literals
+            .iter()
+            .filter(|l| l.len() >= crate::config::MASK_LITERAL_MIN_BYTES)
+        {
+            all.push(literal.clone());
+            for encoded in [
+                STANDARD.encode(literal),
+                URL_SAFE.encode(literal),
+                URL_SAFE_NO_PAD.encode(literal),
+                url_encode(literal),
+            ] {
+                if encoded != *literal {
+                    all.push(encoded);
+                }
+            }
+        }
+        all.sort();
+        all.dedup();
+        let longest_literal = all.iter().map(String::len).max().unwrap_or(0);
+        let literals = (!all.is_empty()).then(|| {
+            AhoCorasick::builder()
+                .match_kind(MatchKind::LeftmostLongest)
+                .build(&all)
+                .expect("literals build an automaton")
+        });
+        let prefixes_list: Vec<&String> = prefixes.iter().filter(|p| !p.is_empty()).collect();
+        let longest_prefix = prefixes_list.iter().map(|p| p.len()).max().unwrap_or(0);
+        let prefixes = (!prefixes_list.is_empty()).then(|| {
+            AhoCorasick::builder()
+                .match_kind(MatchKind::LeftmostLongest)
+                .build(&prefixes_list)
+                .expect("prefixes build an automaton")
+        });
+        Self {
+            literals,
+            longest_literal,
+            prefixes,
+            longest_prefix,
+            key_begin: Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----").expect("pattern"),
+            key_end: Regex::new(r"-----END [A-Z0-9 ]*-----").expect("pattern"),
+        }
+    }
+
+    /// How many bytes a stream must hold back so that a secret split across chunks is caught.
+    fn hold(&self) -> usize {
+        let literal = self.longest_literal.saturating_sub(1);
+        let bearer = if self.prefixes.is_some() {
+            self.longest_prefix + BEARER_MAX
+        } else {
+            0
+        };
+        literal.max(bearer)
+    }
+
+    /// The byte spans of literal and bearer-token matches in `text`, sorted and merged.
+    fn spans(&self, text: &str) -> Vec<(usize, usize)> {
+        let mut spans = Vec::new();
+        if let Some(ac) = &self.literals {
+            spans.extend(ac.find_iter(text).map(|m| (m.start(), m.end())));
+        }
+        if let Some(ac) = &self.prefixes {
+            let bytes = text.as_bytes();
+            for m in ac.find_iter(text) {
+                let before_ok = m.start() == 0 || !is_word(bytes[m.start() - 1]);
+                if !before_ok {
+                    continue;
+                }
+                let mut end = m.end();
+                while end < bytes.len() && end - m.end() < BEARER_MAX && is_token(bytes[end]) {
+                    end += 1;
+                }
+                spans.push((m.start(), end));
+            }
+        }
+        spans.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::new();
+        for (s, e) in spans {
+            match merged.last_mut() {
+                Some(last) if s <= last.1 => last.1 = last.1.max(e),
+                _ => merged.push((s, e)),
+            }
+        }
+        merged
+    }
+
+    /// `text` masked whole: key blocks line by line (as BATON_SPEC R-BTN-144 class 6 masks
+    /// them), then literals and bearer tokens. Returns the text and the number of matches.
+    pub fn mask_whole(&self, text: &str) -> (String, usize) {
+        let (text, keys) = self.mask_keys(text);
+        let spans = self.spans(&text);
+        (replace_spans(&text, &spans), keys + spans.len())
+    }
+
+    fn mask_keys(&self, text: &str) -> (String, usize) {
+        if !text.contains("-----BEGIN ") {
+            return (text.to_string(), 0);
+        }
+        let mut held = false;
+        let mut count = 0;
+        let lines: Vec<String> = text
+            .split('\n')
+            .map(|line| {
+                if !held {
+                    if let Some(m) = self.key_begin.find(line) {
+                        count += 1;
+                        held = !self.key_end.is_match(&line[m.start()..]);
+                        return format!("{}{MASK}", &line[..m.start()]);
+                    }
+                    line.to_string()
+                } else {
+                    if self.key_end.is_match(line) {
+                        held = false;
+                    }
+                    MASK.to_string()
+                }
+            })
+            .collect();
+        (lines.join("\n"), count)
+    }
+
+    /// Every string leaf and object key of `value`, masked whole, except the id fields.
+    fn mask_value(&self, value: &mut Value, count: &mut usize) {
+        match value {
+            Value::String(s) => {
+                let (masked, n) = self.mask_whole(s);
+                *count += n;
+                *s = masked;
+            }
+            Value::Array(items) => items.iter_mut().for_each(|v| self.mask_value(v, count)),
+            Value::Object(obj) => {
+                let old = std::mem::take(obj);
+                for (key, mut v) in old {
+                    if !(ID_FIELDS.contains(&key.as_str()) && v.is_string()) {
+                        self.mask_value(&mut v, count);
+                    }
+                    let (key, n) = self.mask_whole(&key);
+                    *count += n;
+                    obj.insert(key, v);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.literals.is_none() && self.prefixes.is_none()
+    }
+}
+
+fn is_word(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn is_token(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+fn replace_spans(text: &str, spans: &[(usize, usize)]) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    for &(s, e) in spans {
+        out.push_str(&text[at..s]);
+        out.push_str(MASK);
+        at = e;
+    }
+    out.push_str(&text[at..]);
+    out
+}
+
+fn url_encode(text: &str) -> String {
+    text.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
+}
+
+fn floor_char_boundary(text: &str, mut at: usize) -> usize {
+    at = at.min(text.len());
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+
+/// One text stream's state: what is held back, and whether a key block is open.
+#[derive(Default)]
+struct Stream {
+    held: String,
+    since: Option<Instant>,
+}
+
+/// The masking stage for one session: the list, and the open streams.
+pub struct Masker {
+    list: std::sync::Arc<MaskList>,
+    streams: HashMap<(String, String), Stream>,
+    /// Matches seen, for the journal's notes (SPT-6); logged meanwhile.
+    pub matches: u64,
+}
+
+impl Masker {
+    pub fn new(list: std::sync::Arc<MaskList>) -> Self {
+        Self {
+            list,
+            streams: HashMap::new(),
+            matches: 0,
+        }
+    }
+
+    /// Mask one message from the agent. Returns what goes on, in order: any held stream text
+    /// this message releases, as chunks of their own, then the message itself, masked (or
+    /// nothing, when a chunk is held whole).
+    pub fn process(&mut self, frame: Incoming) -> Vec<Incoming> {
+        if self.list.is_empty() {
+            return vec![frame];
+        }
+        let mut out = Vec::new();
+        if let Some((session, kind, text)) = stream_chunk(&frame) {
+            // A chunk of another kind in this session ends that session's other streams.
+            out.extend(self.release_session(&session, Some(&kind)));
+            let emitted = self.push(&session, &kind, &text);
+            if !emitted.is_empty() {
+                out.push(with_chunk_text(frame, &emitted));
+            }
+            return out;
+        }
+        match session_of(&frame) {
+            Some(session) => out.extend(self.release_session(&session, None)),
+            // A response names no session: it may settle a prompt, whose text must leave first,
+            // so it releases every held stream.
+            None => out.extend(self.release_all()),
+        }
+        out.push(self.mask_frame(frame));
+        out
+    }
+
+    /// Release every stream held longer than `RELEASE_AFTER` (call when `next_deadline` passes).
+    pub fn release_due(&mut self, now: Instant) -> Vec<Incoming> {
+        let due: Vec<(String, String)> = self
+            .streams
+            .iter()
+            .filter(|(_, s)| {
+                s.since
+                    .is_some_and(|t| now.duration_since(t) >= RELEASE_AFTER)
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        due.into_iter()
+            .filter_map(|(session, kind)| self.release(&session, &kind))
+            .collect()
+    }
+
+    /// When the next held stream is due for release.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.streams
+            .values()
+            .filter_map(|s| s.since)
+            .min()
+            .map(|t| t + RELEASE_AFTER)
+    }
+
+    fn mask_frame(&mut self, frame: Incoming) -> Incoming {
+        let mut count = 0;
+        let frame = match frame {
+            Incoming::Request(mut r) => {
+                if let Some(p) = r.params.as_mut() {
+                    self.list.mask_value(p, &mut count);
+                }
+                Incoming::Request(r)
+            }
+            Incoming::Notification(mut n) => {
+                if let Some(p) = n.params.as_mut() {
+                    self.list.mask_value(p, &mut count);
+                }
+                Incoming::Notification(n)
+            }
+            Incoming::Response(mut r) => {
+                if let Some(v) = r.result.as_mut() {
+                    self.list.mask_value(v, &mut count);
+                }
+                if let Some(err) = r.error.as_mut() {
+                    let (m, n) = self.list.mask_whole(&err.message);
+                    err.message = m;
+                    count += n;
+                    if let Some(d) = err.data.as_mut() {
+                        self.list.mask_value(d, &mut count);
+                    }
+                }
+                Incoming::Response(r)
+            }
+        };
+        self.note(count);
+        frame
+    }
+
+    fn note(&mut self, count: usize) {
+        if count > 0 {
+            self.matches += count as u64;
+            tracing::info!(matches = count, "masked secrets in agent output");
+        }
+    }
+
+    /// Add `text` to a stream; return what may leave now, masked.
+    fn push(&mut self, session: &str, kind: &str, text: &str) -> String {
+        let key = (session.to_string(), kind.to_string());
+        let stream = self.streams.entry(key.clone()).or_default();
+        let mut buf = std::mem::take(&mut stream.held);
+        buf.push_str(text);
+        let list = std::sync::Arc::clone(&self.list);
+
+        // An open key block: hold from its BEGIN line until its END, or mask it whole at
+        // KEY_HOLD bytes.
+        let mut cut = buf.len().saturating_sub(list.hold());
+        if let Some(begin) = list.key_begin.find(&buf) {
+            let line_start = buf[..begin.start()].rfind('\n').map_or(0, |i| i + 1);
+            let closed = list.key_end.is_match(&buf[begin.start()..]);
+            if !closed {
+                if buf.len() - line_start > KEY_HOLD {
+                    // Never closed: the whole held run goes.
+                    let (head, _) = list.mask_whole(&buf[..line_start]);
+                    let emitted = format!("{head}{MASK}");
+                    self.streams.get_mut(&key).expect("stream").since = None;
+                    self.note(1);
+                    return emitted;
+                }
+                cut = cut.min(line_start);
+            }
+        }
+        // Never cut through a match: one that crosses or touches the cut is held whole.
+        for (s, e) in list.spans(&buf) {
+            if s < cut && e >= cut {
+                cut = s;
+            }
+        }
+        let cut = floor_char_boundary(&buf, cut);
+        let held = buf.split_off(cut);
+        let (emitted, n) = list.mask_whole(&buf);
+        self.note(n);
+        let stream = self.streams.get_mut(&key).expect("stream");
+        stream.since = if held.is_empty() {
+            None
+        } else {
+            stream.since.or(Some(Instant::now()))
+        };
+        stream.held = held;
+        emitted
+    }
+
+    /// Release one stream's held text as a chunk of its own, masked whole.
+    fn release(&mut self, session: &str, kind: &str) -> Option<Incoming> {
+        let stream = self
+            .streams
+            .get_mut(&(session.to_string(), kind.to_string()))?;
+        stream.since = None;
+        if stream.held.is_empty() {
+            return None;
+        }
+        let held = std::mem::take(&mut stream.held);
+        let (text, n) = self.list.mask_whole(&held);
+        self.note(n);
+        Some(Incoming::Notification(IncomingNotification {
+            jsonrpc: JsonRpcVersion,
+            method: "session/update".into(),
+            params: Some(json!({
+                "sessionId": session,
+                "update": {"sessionUpdate": kind, "content": {"type": "text", "text": text}},
+            })),
+        }))
+    }
+
+    fn release_all(&mut self) -> Vec<Incoming> {
+        let keys: Vec<(String, String)> = self.streams.keys().cloned().collect();
+        keys.into_iter()
+            .filter_map(|(session, kind)| self.release(&session, &kind))
+            .collect()
+    }
+
+    fn release_session(&mut self, session: &str, except: Option<&str>) -> Vec<Incoming> {
+        let kinds: Vec<String> = self
+            .streams
+            .keys()
+            .filter(|(s, k)| s == session && Some(k.as_str()) != except)
+            .map(|(_, k)| k.clone())
+            .collect();
+        kinds
+            .into_iter()
+            .filter_map(|k| self.release(session, &k))
+            .collect()
+    }
+}
+
+/// `(session, kind, text)` for a text chunk update that forms a stream.
+fn stream_chunk(frame: &Incoming) -> Option<(String, String, String)> {
+    let Incoming::Notification(n) = frame else {
+        return None;
+    };
+    if n.method != "session/update" {
+        return None;
+    }
+    let params = n.params.as_ref()?;
+    let update = params.get("update")?;
+    let kind = update.get("sessionUpdate")?.as_str()?;
+    if !STREAM_KINDS.contains(&kind) {
+        return None;
+    }
+    let content = update.get("content")?;
+    if content.get("type")?.as_str()? != "text" {
+        return None;
+    }
+    // A chunk with anything but its text to mask (annotations, _meta) is masked whole instead.
+    let only_text = content
+        .as_object()?
+        .keys()
+        .all(|k| k == "type" || k == "text")
+        && update
+            .as_object()?
+            .keys()
+            .all(|k| k == "sessionUpdate" || k == "content");
+    if !only_text {
+        return None;
+    }
+    Some((
+        params.get("sessionId")?.as_str()?.to_string(),
+        kind.to_string(),
+        content.get("text")?.as_str()?.to_string(),
+    ))
+}
+
+fn with_chunk_text(frame: Incoming, text: &str) -> Incoming {
+    match frame {
+        Incoming::Notification(mut n) => {
+            if let Some(content) = n
+                .params
+                .as_mut()
+                .and_then(|p| p.get_mut("update"))
+                .and_then(|u| u.get_mut("content"))
+                .and_then(Value::as_object_mut)
+            {
+                content.insert("text".into(), Value::String(text.to_string()));
+            }
+            Incoming::Notification(n)
+        }
+        other => other,
+    }
+}
+
+fn session_of(frame: &Incoming) -> Option<String> {
+    let params = match frame {
+        Incoming::Request(r) => r.params.as_ref(),
+        Incoming::Notification(n) => n.params.as_ref(),
+        Incoming::Response(_) => None,
+    }?;
+    params
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    const SECRET: &str = "s3cr3t-value-ABCDEFG";
+
+    fn list() -> Arc<MaskList> {
+        Arc::new(MaskList::new(&[SECRET.to_string()], &["brt_".to_string()]))
+    }
+
+    fn chunk(text: &str) -> Incoming {
+        Incoming::from_value(json!({"jsonrpc":"2.0","method":"session/update","params":{
+            "sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}}}))
+        .unwrap()
+    }
+
+    fn texts(frames: &[Incoming]) -> String {
+        frames
+            .iter()
+            .filter_map(|f| match f {
+                Incoming::Notification(n) => n
+                    .params
+                    .as_ref()
+                    .and_then(|p| p["update"]["content"]["text"].as_str().map(str::to_string)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_secret_split_across_three_chunks_never_leaves() {
+        let mut m = Masker::new(list());
+        let mut out = Vec::new();
+        for part in ["token is s3cr", "3t-value-AB", "CDEFG, done"] {
+            out.extend(m.process(chunk(part)));
+        }
+        out.extend(m.process(Incoming::from_value(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"plan","entries":[]}}})).unwrap()));
+        let all = texts(&out);
+        assert!(!all.contains("s3cr"), "{all}");
+        assert_eq!(all, "token is ***, done");
+    }
+
+    #[test]
+    fn a_json_escaped_secret_is_masked_as_decoded_text() {
+        let mut m = Masker::new(Arc::new(MaskList::new(
+            &["quote\"and\\slash".to_string()],
+            &[],
+        )));
+        let frame = Incoming::parse(br#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call","title":"x quote\"and\\slash y"}}}"#).unwrap();
+        let out = m.process(frame);
+        let Incoming::Notification(n) = &out[0] else {
+            panic!()
+        };
+        assert_eq!(n.params.as_ref().unwrap()["update"]["title"], "x *** y");
+    }
+
+    #[test]
+    fn encoded_forms_and_keys_are_masked_but_ids_are_not() {
+        let mut m = Masker::new(list());
+        let b64 = STANDARD.encode(SECRET);
+        let frame = Incoming::from_value(json!({"jsonrpc":"2.0","method":"session/update","params":{
+            "sessionId": SECRET,
+            "update":{"sessionUpdate":"tool_call","toolCallId":"t1","rawInput":{"auth": format!("Basic {b64}"), SECRET: 1}}}})).unwrap();
+        let out = m.process(frame);
+        let Incoming::Notification(n) = &out[0] else {
+            panic!()
+        };
+        let p = n.params.as_ref().unwrap();
+        assert_eq!(p["sessionId"], SECRET, "an id field is never masked");
+        assert_eq!(p["update"]["rawInput"]["auth"], "Basic ***");
+        assert!(p["update"]["rawInput"].get("***").is_some(), "{p}");
+    }
+
+    #[test]
+    fn a_key_block_across_chunks_is_held_then_masked_whole() {
+        let mut m = Masker::new(list());
+        let mut out = Vec::new();
+        for part in [
+            "key:\n-----BEGIN RSA PRIV",
+            "ATE KEY-----\nMIIEow",
+            "IBAAK\n-----END RSA PRIVATE KEY-----\nafter",
+        ] {
+            out.extend(m.process(chunk(part)));
+        }
+        out.extend(m.release_due(Instant::now() + RELEASE_AFTER));
+        let all = texts(&out);
+        assert!(!all.contains("MIIE"), "{all}");
+        assert_eq!(all, "key:\n***\n***\n***\nafter");
+    }
+
+    #[test]
+    fn a_bearer_token_at_a_chunks_end_waits_for_its_rest() {
+        let mut m = Masker::new(list());
+        let mut out = m.process(chunk("use brt_abc"));
+        out.extend(m.process(chunk("def123 now")));
+        out.extend(m.release_due(Instant::now() + RELEASE_AFTER));
+        assert_eq!(texts(&out), "use *** now");
+    }
+
+    #[test]
+    fn held_text_is_released_after_the_delay() {
+        let mut m = Masker::new(list());
+        // Shorter than the hold-back: held whole, then released after the delay.
+        let out = m.process(chunk("hello"));
+        assert!(out.is_empty(), "nothing leaves before the delay");
+        let rest = m.release_due(Instant::now() + RELEASE_AFTER);
+        assert_eq!(texts(&rest), "hello");
+        assert!(m.next_deadline().is_none());
+    }
+
+    #[test]
+    fn a_response_releases_held_text_before_it() {
+        let mut m = Masker::new(list());
+        assert!(m.process(chunk("the answer")).is_empty());
+        let response = Incoming::from_value(
+            json!({"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}),
+        )
+        .unwrap();
+        let out = m.process(response);
+        assert_eq!(out.len(), 2);
+        assert_eq!(texts(&out[..1]), "the answer");
+        assert!(matches!(out[1], Incoming::Response(_)));
+    }
+
+    #[test]
+    fn short_literals_are_skipped_and_an_empty_list_passes_everything() {
+        let short = MaskList::new(&["short".to_string()], &[]);
+        assert!(short.is_empty());
+        let mut m = Masker::new(Arc::new(MaskList::default()));
+        let out = m.process(chunk("anything"));
+        assert_eq!(texts(&out), "anything");
+    }
+
+    #[test]
+    fn the_baton_fixtures_hold() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/baton-mask.json")).unwrap();
+        let prefixes: Vec<String> = fixture["prefixes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p.as_str().unwrap().to_string())
+            .collect();
+        let list = MaskList::new(&[], &prefixes);
+        for case in fixture["cases"].as_array().unwrap() {
+            let (got, _) = list.mask_whole(case["in"].as_str().unwrap());
+            assert_eq!(got, case["out"].as_str().unwrap(), "{}", case["in"]);
+        }
+    }
+}

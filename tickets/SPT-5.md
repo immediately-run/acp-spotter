@@ -1,9 +1,12 @@
 ---
 id: SPT-5
 title: "SPT-5 — Masking before anything leaves: the streaming masker, with Baton's R-BTN-144 list"
-status: available
+status: done
+prs: [https://github.com/immediately-run/acp-spotter/pull/6]
 depends_on: [SPT-2, SPT-3]
 description: Mask every string Spotter sends to a client, replays or journals, per session as one stream with a hold-back, using the configured literals, the secret-named variables of each launch's environment, and the bearer and PEM patterns, shared with Baton's R-BTN-144 through common fixtures.
+assignee: Claude
+updated: 2026-12-01
 ---
 
 **Brief:** the owner, 2026-12-01 (in a Claude Code session): "I'd fork acp-mux as spotter ( with proper attribution, of course), add what we need, and release it. Under the same MIT license." and "Public is fine. acp-spotter Is a good name for disambiguating".
@@ -38,8 +41,12 @@ A value split across three updates; a JSON-escaped value; a PEM block across upd
 
 ### Exit criteria
 
-- [ ] The tests pass; clippy and fmt clean; R-SPT-14 marked built.
+- [x] The tests pass; clippy and fmt clean; R-SPT-14 marked built (partly: its journal notes and the masking of inputs in echoes wait for SPT-6 and SPT-7).
 
 ## Status
 
 _filed 2026-12-01._
+
+_2026-12-01: claimed by Claude._
+
+_2026-12-01: built: src/mask.rs, the masking list (configured literals, the launch's secret-named values, base64 and URL-encoded forms, bearer prefixes, key blocks) and the masker, whole strings and per-session chunk streams with hold-back and release; applied in the actor before fan-out and replay, with a release timer in the mux loop. Baton's whole-string cases vendored as tests/fixtures/baton-mask.json, source named. Found and fixed on the way: a prompt's held text left after the prompt's response, so the launcher printed nothing; a response now releases every held stream first. Tests: unit (split secret, JSON escaping, encodings, ids, key block across chunks, bearer token at a chunk's end, release, Baton's fixtures) and end to end (a launch's secret and a configured literal masked in what the agent says)._

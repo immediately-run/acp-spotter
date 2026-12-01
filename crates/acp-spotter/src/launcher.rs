@@ -22,6 +22,7 @@ use tokio::time::{Instant, timeout};
 
 use crate::agent::process::AgentProcess;
 use crate::config::LauncherConfig;
+use crate::mask::MaskList;
 use crate::mux::{MuxHandle, MuxMsg, MuxRegistry};
 use crate::subscriber::{OutMsg, Subscriber};
 use crate::wire;
@@ -55,6 +56,8 @@ struct Pending {
     control: mpsc::UnboundedSender<String>,
     cwd: String,
     prompt: Option<Vec<Value>>,
+    /// The launch's secret-named environment values, for the masking list (SPEC R-SPT-5).
+    secrets: Vec<String>,
 }
 
 impl Launcher {
@@ -247,6 +250,7 @@ impl Launcher {
                 control: control_tx,
                 cwd: parsed.cwd,
                 prompt: parsed.prompt,
+                secrets: parsed.secrets,
             });
         }
         write_line(
@@ -348,9 +352,24 @@ impl Launcher {
             true,
             out_tx,
         );
+        // The masking list: the configuration's, and the launch's secret-named values; nothing
+        // else adds to it (SPEC R-SPT-14). Bounded as the configuration is.
+        let mut literals = self.config.masking.literals.clone();
+        literals.extend(
+            pending
+                .secrets
+                .iter()
+                .filter(|v| v.len() <= crate::config::MASK_LITERAL_MAX_BYTES)
+                .cloned(),
+        );
+        literals.truncate(crate::config::MASK_LITERALS_MAX);
+        let mask = Arc::new(MaskList::new(
+            &literals,
+            &self.config.masking.bearer_prefixes,
+        ));
         let handle = match self
             .registry
-            .install_launched(agent, subscriber, pending.cwd.clone())
+            .install_launched(agent, subscriber, pending.cwd.clone(), mask)
             .await
         {
             Ok(h) => h,
@@ -377,6 +396,7 @@ struct ParsedLaunch {
     argv: Vec<String>,
     cwd: String,
     prompt: Option<Vec<Value>>,
+    secrets: Vec<String>,
 }
 
 fn parse_launch(params: &Value) -> Result<ParsedLaunch, String> {
@@ -400,20 +420,27 @@ fn parse_launch(params: &Value) -> Result<ParsedLaunch, String> {
         .filter(|c| c.starts_with('/'))
         .ok_or("cwd must be an absolute path")?
         .to_string();
-    if let Some(env) = params.get("env")
-        && !env
-            .as_object()
-            .is_some_and(|m| m.values().all(Value::is_string))
-    {
-        return Err("env must map names to strings".into());
-    }
+    let secrets: Vec<String> = match params.get("env") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Object(m)) if m.values().all(Value::is_string) => m
+            .values()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect(),
+        Some(_) => return Err("env must map names to strings".into()),
+    };
     let prompt = match params.get("prompt") {
         None | Some(Value::Null) => None,
         Some(Value::String(text)) => Some(vec![json!({"type": "text", "text": text})]),
         Some(Value::Array(blocks)) => Some(blocks.clone()),
         Some(_) => return Err("prompt must be text or an array of content blocks".into()),
     };
-    Ok(ParsedLaunch { argv, cwd, prompt })
+    Ok(ParsedLaunch {
+        argv,
+        cwd,
+        prompt,
+        secrets,
+    })
 }
 
 /// The server's own ACP client of the launched agent (SPEC R-SPT-30): `initialize` advertising
