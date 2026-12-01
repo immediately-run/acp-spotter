@@ -95,7 +95,8 @@ impl By {
 
 /// Where a record came from (SPEC R-SPT-17): the server's own reading of the connection a message
 /// arrived on, never what the message says of itself. Derived here, so no record goes without it.
-fn from_of(kind: &str, by: Option<&By>, launch: Option<&str>) -> Value {
+fn from_of(kind: &str, by: Option<&By>, launch: Option<&str>, m: &Value) -> Value {
+    let m_stream = m["params"]["update"]["_meta"]["spotter"]["stream"].as_str();
     let agent = |stream: &str| {
         let mut v = json!({"source": "agent", "stream": stream});
         if let Some(id) = launch {
@@ -104,6 +105,9 @@ fn from_of(kind: &str, by: Option<&By>, launch: Option<&str>) -> Value {
         v
     };
     match (kind, by.map(|b| (b.source, b.pid))) {
+        // A plain program's stderr reaches clients as chunks the server marks with the stream it
+        // read them from (SPEC R-SPT-21); the agent cannot write that mark (R-SPT-8).
+        (kind::ACP_OUT, _) if m_stream == Some("stderr") => agent("stderr"),
         (kind::ACP_OUT, _) => agent("stdout"),
         (kind::AGENT_STDERR, _) => agent("stderr"),
         (_, Some((Source::Keeper, pid))) => {
@@ -364,7 +368,7 @@ impl Writer {
         obj.insert("s".into(), json!(session.unwrap_or("-")));
         obj.insert("k".into(), json!(kind));
         obj.insert("by".into(), by.map_or(Value::Null, By::to_value));
-        obj.insert("from".into(), from_of(kind, by, self.launch.as_deref()));
+        obj.insert("from".into(), from_of(kind, by, self.launch.as_deref(), &m));
         obj.insert("m".into(), m);
         if !cuts.is_empty() {
             obj.insert("cut".into(), Value::Array(cuts));

@@ -12,6 +12,10 @@ pub const OUTPUT: &str = "_spotter/output";
 pub const SETTLED: &str = "_spotter/settled";
 pub const FAILED: &str = "_spotter/failed";
 pub const STOP: &str = "_spotter/stop";
+/// The server to a plain launch: start the program now (SPEC R-SPT-21).
+pub const START: &str = "_spotter/start";
+/// The server to a plain launch: the prompt was cancelled; interrupt the program.
+pub const INTERRUPT: &str = "_spotter/interrupt";
 pub const PID: &str = "_spotter/pid";
 pub const EXIT: &str = "_spotter/exit";
 pub const EXPECT_LAUNCH: &str = "_spotter/expect_launch";

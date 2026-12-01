@@ -1,9 +1,10 @@
 ---
 id: SPT-8
 title: "SPT-8 — Plain command-line tools as ACP sessions: the one-shot adapter, and a pseudo-terminal for tools that need one"
-status: available
+status: done
 depends_on: [SPT-3, SPT-5, SPT-6]
 description: "acp-spotter launch --plain runs a program that does not speak ACP as one prompt: its stdin from the prompt, its stdout and stderr as message chunks, its exit settling the prompt, cancel as SIGINT then SIGTERM; --pty gives it a pseudo-terminal the keeper relays."
+updated: 2026-12-01
 ---
 
 **Brief:** the owner, 2026-12-01 (in a Claude Code session): "I'd fork acp-mux as spotter ( with proper attribution, of course), add what we need, and release it. Under the same MIT license." and "Public is fine. acp-spotter Is a good name for disambiguating".
@@ -37,10 +38,12 @@ A tool that prints to both streams and exits non-zero; a cancelled long-running 
 
 ### Exit criteria
 
-- [ ] The tests pass; clippy and fmt clean; R-SPT-21 and 22 marked built.
+- [x] The tests pass; clippy and fmt clean; R-SPT-21 and 22 marked built.
 
 ## Status
 
 _filed 2026-12-01._
 
 _2026-12-01: owns SPEC §14 question 4 from SPT-2: which deterministic tools matter first, and so whether line-interactive mode is needed early; ask the owner before building beyond the one-shot adapter._
+
+_2026-12-01: done._

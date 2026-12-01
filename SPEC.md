@@ -335,18 +335,25 @@ to run; it makes a session safe to share, as far as §12 says.
 
 ## 8. Plain command-line tools
 
-- **R-SPT-21 (the plain adapter, one-shot).** `planned` `acp-spotter launch --plain -- <argv>`
+- **R-SPT-21 (the plain adapter, one-shot).** `built` (SPT-8) `acp-spotter launch --plain -- <argv>`
   presents a program that does not speak ACP as an ACP session. The server answers `initialize` and
   `session/new` for it itself (the only place it makes up a session; the session id is
   `plain-<launch id>`). The keeper starts the program only when the first prompt arrives (the
   launch's own, R-SPT-4); the prompt's text goes to its stdin, which then closes. Stdout and stderr
   stream as `agent_message_chunk` with `_meta.spotter.stream` `stdout` or `stderr`; bytes that are
   not UTF-8 are replaced, with a `note`. Its exit settles the prompt with `end_turn` and
-  `_meta.spotter.exit`. A second prompt is refused. `session/cancel` closes stdin and has the
-  keeper send `SIGINT`, then `SIGTERM` after 5 seconds.
-- **R-SPT-22 (terminal-sensitive tools).** `planned` With `--pty`, the keeper gives the program a
+  `_meta.spotter.exit` (and `signal`), once both the program's output has ended and the keeper
+  has reported its exit, or 5 seconds after one without the other; then the session ends. A
+  cancelled prompt settles `cancelled`. Each line of output is one chunk, blank lines included, and
+  stderr is read like stdout, never dropped. A second prompt is refused `-33001`, and every other
+  request `-32601`. `session/cancel` closes stdin and has the
+  keeper send `SIGINT`, then `SIGTERM` after 5 seconds. The server tells the keeper to start and
+  to interrupt on the launch's control connection (`_spotter/start`, `_spotter/interrupt`).
+- **R-SPT-22 (terminal-sensitive tools).** `built` (SPT-8: `nix`'s `pty`, MIT, already a dependency) With `--pty`, the keeper gives the program a
   pseudo-terminal and relays its master side over the `stdio` connection, as the program's user;
-  stdout and stderr arrive merged as `stdout`, and the `stderr` connection carries nothing.
+  stdout and stderr arrive merged as `stdout`, and the `stderr` connection carries nothing. The
+  terminal does not echo, so the prompt's text is not shown back as output, and the end of the
+  server's input becomes the terminal's end-of-file.
 - Line-interactive tools and full-screen programs are out of scope for 0.1.
 
 ## 9. Lifecycle

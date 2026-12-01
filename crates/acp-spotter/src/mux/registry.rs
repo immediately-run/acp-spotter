@@ -101,6 +101,18 @@ pub struct MuxRegistry {
     mask: Arc<MaskList>,
 }
 
+/// What a launch brings to the session it installs (SPEC R-SPT-4).
+pub struct Launched {
+    pub agent: AgentProcess,
+    /// The server's own launch client, the session's first subscriber.
+    pub subscriber: Subscriber,
+    pub agent_cwd: String,
+    pub mask: Arc<MaskList>,
+    pub journal: Option<Journal>,
+    pub permissions: crate::mux::PermissionPolicy,
+    pub plain: Option<crate::mux::PlainSpec>,
+}
+
 impl MuxRegistry {
     pub fn new(
         agent_cmd: Option<AgentCmd>,
@@ -211,13 +223,17 @@ impl MuxRegistry {
     /// subscriber. Refused if this is not launcher mode or a session already ran.
     pub async fn install_launched(
         self: &Arc<Self>,
-        agent: AgentProcess,
-        subscriber: Subscriber,
-        agent_cwd: String,
-        mask: Arc<MaskList>,
-        journal: Option<Journal>,
-        permissions: crate::mux::PermissionPolicy,
+        launched: Launched,
     ) -> Result<MuxHandle, RegistryError> {
+        let Launched {
+            agent,
+            subscriber,
+            agent_cwd,
+            mask,
+            journal,
+            permissions,
+            plain,
+        } = launched;
         let Some(mux_id) = self.launcher_mux.clone() else {
             return Err(RegistryError::UnknownMux);
         };
@@ -230,6 +246,7 @@ impl MuxRegistry {
             agent,
             mux_id.clone(),
             MuxOptions {
+                plain,
                 permissions,
                 journal,
                 mask,
@@ -316,6 +333,7 @@ impl MuxRegistry {
             agent,
             mux_id.to_string(),
             MuxOptions {
+                plain: None,
                 permissions: Default::default(),
                 journal: None,
                 mask: Arc::clone(&self.mask),

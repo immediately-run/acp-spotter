@@ -202,6 +202,14 @@ pub enum Command {
         /// More environment variable names whose values are secret, for the masking list.
         #[arg(long, value_name = "NAME", value_delimiter = ',')]
         mask_env: Vec<String>,
+        /// The command is a plain program, not an ACP agent: the server presents it as a session,
+        /// the prompt's text on its stdin, its output streamed (SPEC R-SPT-21).
+        #[arg(long)]
+        plain: bool,
+        /// With `--plain`, give the program a pseudo-terminal, for tools that buffer otherwise
+        /// (SPEC R-SPT-22): its stdout and stderr arrive merged.
+        #[arg(long, requires = "plain")]
+        pty: bool,
         /// The agent's command and arguments: an ACP agent speaking on stdio.
         #[arg(last = true, required = true, value_name = "AGENT")]
         argv: Vec<String>,
