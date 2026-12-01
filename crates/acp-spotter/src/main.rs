@@ -25,6 +25,8 @@ fn main() -> Result<()> {
             prompt_file,
             prompt_stdin,
             mask_env,
+            plain,
+            pty,
             argv,
         }) => {
             let prompt = if let Some(path) = prompt_file {
@@ -43,6 +45,8 @@ fn main() -> Result<()> {
                 socket,
                 prompt,
                 mask_env,
+                plain,
+                pty,
                 argv,
             }) {
                 Ok(code) => std::process::exit(code),

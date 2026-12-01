@@ -69,6 +69,8 @@ pub enum MuxMsg {
     AgentStderrLine(Vec<u8>),
     AgentDied,
     ExtensionWake(Vec<u8>),
+    /// The keeper's report of a plain program's exit (SPEC R-SPT-21).
+    PlainExit(Value),
     /// Close one client with a code (a frame over the bound, SPEC R-SPT-29).
     CloseClient {
         peer_id: String,
@@ -150,8 +152,48 @@ impl Default for PermissionPolicy {
     }
 }
 
+/// A plain program the server presents as a session (SPEC R-SPT-21): the session id it makes up,
+/// and how it asks the keeper to start the program and to interrupt it.
+#[derive(Clone)]
+pub struct PlainSpec {
+    pub session_id: String,
+    pub start: Arc<dyn Fn() + Send + Sync>,
+    pub interrupt: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl std::fmt::Debug for PlainSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlainSpec")
+            .field("session_id", &self.session_id)
+            .finish()
+    }
+}
+
+/// A plain session's progress: one prompt, then the program's output, then its exit.
+#[derive(Debug)]
+struct PlainState {
+    spec: PlainSpec,
+    prompted: bool,
+    cancelled: bool,
+    /// The program's output has ended (its stdout reached end-of-file).
+    eof: bool,
+    /// The keeper's report of the program's exit (a claim, SPEC R-SPT-5).
+    exit: Option<Value>,
+    /// The prompt's text, to write to the program's stdin and close it.
+    input: Option<Vec<u8>>,
+    close_input: bool,
+    /// Since when one of the two ends has been seen without the other.
+    half_ended_at: Option<Instant>,
+}
+
+/// How long a plain session waits for its program's exit report once its output has ended, or
+/// the other way round, before it settles with what it has.
+const PLAIN_SETTLE_WAIT: Duration = Duration::from_secs(5);
+
 #[derive(Debug, Clone)]
 pub struct MuxOptions {
+    /// A plain program instead of an ACP agent (SPEC R-SPT-21).
+    pub plain: Option<PlainSpec>,
     /// Who is offered the agent's permission requests, and the default (SPEC R-SPT-12).
     pub permissions: PermissionPolicy,
     /// The journal (SPEC §7): every message in and out, recorded once, in launcher mode.
@@ -231,6 +273,7 @@ pub struct MuxCore {
     /// Prompts waiting behind the one in flight, in arrival order (SPEC R-SPT-13).
     queue: VecDeque<(String, IncomingRequest)>,
     permissions: PermissionPolicy,
+    plain: Option<PlainState>,
     /// Since when permission requests have been pending with no eligible client connected.
     unattended_since: Option<Instant>,
 }
@@ -275,6 +318,16 @@ impl MuxCore {
             draining: false,
             queue: VecDeque::new(),
             permissions: options.permissions.clone(),
+            plain: options.plain.clone().map(|spec| PlainState {
+                spec,
+                prompted: false,
+                cancelled: false,
+                eof: false,
+                exit: None,
+                input: None,
+                close_input: false,
+                half_ended_at: None,
+            }),
             unattended_since: None,
             agent_outbox: Vec::new(),
             self_tx,
@@ -499,6 +552,12 @@ impl MuxCore {
         notif: IncomingNotification,
         bytes: Vec<u8>,
     ) {
+        if self.plain.is_some() {
+            if notif.method == "session/cancel" {
+                self.plain_cancel(peer_id, notif);
+            }
+            return;
+        }
         match notif.method.as_str() {
             CANCEL_REQUEST_METHOD => {
                 if let Some(bytes) = self.handle_subscriber_cancel(peer_id, notif) {
@@ -688,6 +747,21 @@ impl MuxCore {
                 self.answer_load(peer_id, req);
                 return;
             }
+            "initialize" | "session/new" | "session/prompt" if self.plain.is_some() => {
+                self.plain_request(ext, peer_id, req);
+                return;
+            }
+            _ if self.plain.is_some()
+                && !matches!(req.method.as_str(), "session/load" | "session/resume") =>
+            {
+                self.send_error_response(
+                    peer_id,
+                    req.id,
+                    crate::wire::ERR_METHOD_NOT_FOUND,
+                    "not offered by a plain session",
+                );
+                return;
+            }
             "initialize" => {
                 if let Some(result) = self.initialize_cache.clone() {
                     self.send_result_response(peer_id, req.id, result);
@@ -842,6 +916,164 @@ impl MuxCore {
         self.send_result_response(peer_id, req.id, result);
     }
 
+    /// A plain session's own answers (SPEC R-SPT-21): `initialize` and `session/new` made up by
+    /// the server, and its one prompt, whose text becomes the program's stdin.
+    fn plain_request(&mut self, _ext: &mut dyn MuxExtension, peer_id: &str, req: IncomingRequest) {
+        let Some(plain) = self.plain.as_mut() else {
+            return;
+        };
+        match req.method.as_str() {
+            "initialize" => {
+                let result = json!({"protocolVersion": 1,
+                    "agentCapabilities": {"loadSession": false, "promptCapabilities": {}},
+                    "authMethods": [],
+                    "agentInfo": {"name": "acp-spotter plain", "version": env!("CARGO_PKG_VERSION")}});
+                self.initialize_cache = Some(result.clone());
+                self.send_result_response(peer_id, req.id, result);
+            }
+            "session/new" => {
+                let session = plain.spec.session_id.clone();
+                let result = json!({"sessionId": session});
+                self.canonical_session_id = Some(session);
+                self.session_new_cache = Some(result.clone());
+                self.send_result_response(peer_id, req.id, result);
+            }
+            _ => {
+                if plain.prompted {
+                    self.send_error_response(
+                        peer_id,
+                        req.id,
+                        crate::wire::ERR_NOT_PERMITTED,
+                        "a plain session takes one prompt",
+                    );
+                    return;
+                }
+                plain.prompted = true;
+                let text: String = req
+                    .params
+                    .as_ref()
+                    .and_then(|p| p.get("prompt"))
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|b| b.get("text").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                plain.input = Some(text.into_bytes());
+                (plain.spec.start)();
+                let mux_id = self.next_mux_id;
+                self.next_mux_id = self.next_mux_id.saturating_add(1);
+                self.pending.insert(
+                    mux_id,
+                    PendingRequest {
+                        peer_id: peer_id.to_string(),
+                        original_id: req.id.clone(),
+                        handshake: None,
+                        deliver_response: true,
+                    },
+                );
+                self.prompt_in_flight = Some(mux_id);
+                let m = serde_json::to_value(&req).unwrap_or(Value::Null);
+                let by = self.by_for(Some(peer_id));
+                let session = session_id_of(&m);
+                self.journal(kind::ACP_IN, session.as_deref(), by.as_ref(), m, false);
+                self.echo_prompt(peer_id, req.params.as_ref());
+            }
+        }
+    }
+
+    /// A cancel on a plain session: the program's stdin closes and the keeper interrupts it.
+    fn plain_cancel(&mut self, peer_id: &str, notif: IncomingNotification) {
+        if self.prompt_in_flight.is_none() {
+            return;
+        }
+        if let Some(plain) = self.plain.as_mut() {
+            plain.cancelled = true;
+            plain.close_input = true;
+            (plain.spec.interrupt)();
+        }
+        let m = serde_json::to_value(&notif).unwrap_or(Value::Null);
+        let by = self.by_for(Some(peer_id));
+        let session = session_id_of(&m);
+        self.journal(kind::ACP_IN, session.as_deref(), by.as_ref(), m, false);
+        self.announce_input(peer_id, "session/cancel", json!({"params": notif.params}));
+    }
+
+    /// One line of a plain program's output, as a chunk of the session's message, masked like
+    /// an agent's, with the stream it came on (SPEC R-SPT-21).
+    pub(crate) fn plain_output(&mut self, ext: &mut dyn MuxExtension, line: &[u8], stream: &str) {
+        let Some(session) = self.canonical_session_id.clone() else {
+            return;
+        };
+        let text = String::from_utf8_lossy(line);
+        if matches!(text, std::borrow::Cow::Owned(_)) {
+            self.journal(
+                kind::NOTE,
+                None,
+                None,
+                json!({"note": format!("bytes in the program's {stream} that are not UTF-8 were replaced")}),
+                true,
+            );
+        }
+        let frame = json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": session,
+            "update": {"sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": format!("{text}\n")},
+                "_meta": {"spotter": {"stream": stream}}}}});
+        let Ok(frame) = Incoming::from_value(frame) else {
+            return;
+        };
+        for f in self.masker.process(frame) {
+            self.dispatch_agent_frame(ext, f, line.len());
+        }
+    }
+
+    /// Settle a plain session's prompt once its output has ended and its exit is reported, or
+    /// once one has waited `PLAIN_SETTLE_WAIT` for the other. Returns whether it settled.
+    pub(crate) fn plain_try_settle(&mut self, now: Instant) -> bool {
+        let Some(plain) = self.plain.as_mut() else {
+            return false;
+        };
+        if !plain.eof && plain.exit.is_none() {
+            return false;
+        }
+        if !(plain.eof && plain.exit.is_some()) {
+            let since = *plain.half_ended_at.get_or_insert(now);
+            if now < since + PLAIN_SETTLE_WAIT {
+                return false;
+            }
+        }
+        let exit = plain.exit.clone().unwrap_or(Value::Null);
+        let stop = if plain.cancelled {
+            "cancelled"
+        } else {
+            "end_turn"
+        };
+        if let Some(mux_id) = self.prompt_in_flight.take()
+            && let Some(pending) = self.pending.remove(&mux_id)
+        {
+            let result = json!({"stopReason": stop,
+                "_meta": {"spotter": {"exit": exit["code"], "signal": exit["signal"]}}});
+            self.journal(
+                kind::NOTE,
+                None,
+                None,
+                json!({"note": "the plain program settled its prompt", "stopReason": stop, "exit": exit["code"]}),
+                true,
+            );
+            self.send_result_response(&pending.peer_id, pending.original_id, result);
+        }
+        true
+    }
+
+    /// When a half-ended plain session is due to settle anyway.
+    fn plain_settle_due(&self) -> Option<Instant> {
+        self.plain
+            .as_ref()
+            .and_then(|p| p.half_ended_at)
+            .map(|t| t + PLAIN_SETTLE_WAIT)
+    }
+
     /// The author of an input, as clients see it: the journal's `by` (SPEC R-SPT-8).
     fn author_of(&self, peer_id: &str) -> Value {
         self.by_for(Some(peer_id))
@@ -922,6 +1154,10 @@ impl MuxCore {
     fn handle_agent_line(&mut self, ext: &mut dyn MuxExtension, line: Vec<u8>) {
         if let Some(len) = crate::agent::process::oversize_len(&line) {
             self.refuse_agent_line(len, "a line over 8 MiB, discarded to its newline");
+            return;
+        }
+        if self.plain.is_some() {
+            self.plain_output(ext, &line, "stdout");
             return;
         }
         let frame = match Incoming::parse(&line) {
@@ -1058,7 +1294,13 @@ impl MuxCore {
         for id in ids {
             self.settle_permission(&id, cancelled_outcome(), "drain");
         }
-        if self.prompt_in_flight.is_some()
+        if let Some(plain) = self.plain.as_mut() {
+            if self.prompt_in_flight.is_some() {
+                plain.cancelled = true;
+                plain.close_input = true;
+                (plain.spec.interrupt)();
+            }
+        } else if self.prompt_in_flight.is_some()
             && let Some(session) = self.canonical_session_id.clone()
         {
             let cancel = json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session}});
@@ -1077,6 +1319,10 @@ impl MuxCore {
 
     /// Everything toward the agent passes here, so the journal records each with its author.
     pub(crate) fn send_to_agent(&mut self, bytes: Vec<u8>, peer_id: Option<&str>) {
+        // A plain program's stdin carries the prompt's text alone, never JSON-RPC.
+        if self.plain.is_some() {
+            return;
+        }
         if self.journal.is_some() {
             let m: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
             let session = session_id_of(&m);
@@ -1700,6 +1946,7 @@ async fn run_mux(
     tokio::pin!(ttl_sleep);
     let mut ttl_active = false;
     let mut drain: Option<(Instant, oneshot::Sender<u64>)> = None;
+    let mut plain_stdin: Option<JoinHandle<()>> = None;
 
     loop {
         // A drain ends the session once its prompt has settled, or at its deadline.
@@ -1735,9 +1982,39 @@ async fn run_mux(
             return;
         }
         let unattended_sleep = sleep_until(unattended_at.unwrap_or(parked_deadline));
+        // A plain program's prompt text goes to its stdin apart from this loop, and the stdin
+        // closes after it, or at once on a cancel (SPEC R-SPT-21).
+        if let Some(plain) = mux.core.plain.as_mut() {
+            if let Some(bytes) = plain.input.take()
+                && let Some(mut stdin) = agent.take_stdin()
+            {
+                use tokio::io::AsyncWriteExt;
+                plain_stdin = Some(tokio::spawn(async move {
+                    let _ = stdin.write_all(&bytes).await;
+                    let _ = stdin.shutdown().await;
+                }));
+            }
+            if std::mem::take(&mut plain.close_input) {
+                if let Some(task) = plain_stdin.take() {
+                    task.abort();
+                }
+                if let Some(mut stdin) = agent.take_stdin() {
+                    use tokio::io::AsyncWriteExt;
+                    let _ = stdin.shutdown().await;
+                }
+            }
+        }
+        let plain_due = mux.core.plain_settle_due();
+        let plain_sleep = sleep_until(plain_due.unwrap_or(parked_deadline));
 
         tokio::select! {
             _ = unattended_sleep, if unattended_at.is_some() => {}
+            _ = plain_sleep, if plain_due.is_some() => {
+                if mux.core.plain_try_settle(Instant::now()) {
+                    end_plain(&mut mux.core);
+                    break;
+                }
+            }
             _ = drain_sleep, if drain.is_some() => {
                 tracing::warn!(mux = %mux.core.mux_id, "drain deadline reached with a prompt in flight");
             }
@@ -1769,6 +2046,31 @@ async fn run_mux(
                     }
                     MuxMsg::AgentStdoutLine(line) => {
                         mux.core.handle_agent_line(&mut *mux.ext, line);
+                    }
+                    MuxMsg::AgentStderrLine(line) if mux.core.plain.is_some() => {
+                        if let Some(len) = crate::agent::process::oversize_len(&line) {
+                            mux.core.refuse_agent_line(len, "a stderr line over 8 MiB, discarded");
+                        } else {
+                            mux.core.plain_output(&mut *mux.ext, &line, "stderr");
+                        }
+                    }
+                    MuxMsg::AgentDied if mux.core.plain.is_some() => {
+                        if let Some(plain) = mux.core.plain.as_mut() {
+                            plain.eof = true;
+                        }
+                        if mux.core.plain_try_settle(Instant::now()) {
+                            end_plain(&mut mux.core);
+                            break;
+                        }
+                    }
+                    MuxMsg::PlainExit(exit) => {
+                        if let Some(plain) = mux.core.plain.as_mut() {
+                            plain.exit = Some(exit);
+                        }
+                        if mux.core.plain_try_settle(Instant::now()) {
+                            end_plain(&mut mux.core);
+                            break;
+                        }
                     }
                     MuxMsg::AgentStderrLine(line) => {
                         let text = match crate::agent::process::oversize_len(&line) {
@@ -1826,6 +2128,12 @@ async fn run_mux(
     if let Err(err) = agent.shutdown(SHUTDOWN_TIMEOUT).await {
         tracing::warn!(error = %err, "agent shutdown failed");
     }
+}
+
+/// End a plain session once its prompt has settled: the program has exited.
+fn end_plain(core: &mut MuxCore) {
+    core.journal_end("the program exited");
+    core.close_all_subscribers(1000, "the program exited");
 }
 
 /// End a drained session: the journal's last record, then every client closed, which also tells
@@ -2082,6 +2390,7 @@ mod tests {
             MuxCore::new(
                 "mux1".to_string(),
                 MuxOptions {
+                    plain: None,
                     permissions: PermissionPolicy::default(),
                     journal: None,
                     mask: Arc::new(MaskList::default()),
@@ -2125,6 +2434,7 @@ mod tests {
                 agent,
                 "mux1".to_string(),
                 MuxOptions {
+                    plain: None,
                     permissions: PermissionPolicy::default(),
                     journal: None,
                     mask: Arc::new(MaskList::default()),

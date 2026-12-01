@@ -32,13 +32,20 @@ use crate::wire;
 
 /// The variables whose values are secret by name (SPEC R-SPT-14, BATON_SPEC R-BTN-144 class 7).
 const SECRET_SUFFIXES: &[&str] = &["_KEY", "_TOKEN", "_SECRET", "_PASSWORD", "_PAT"];
-/// What the foreground writes to the keeper when the server says stop before the handover.
+/// What the foreground writes to the keeper, before the handover: stop the agent; start a plain
+/// program (SPEC R-SPT-21); interrupt it (a cancelled prompt).
 const HANDOVER_STOP: u8 = b'S';
+const HANDOVER_START: u8 = b'G';
+const HANDOVER_INTERRUPT: u8 = b'I';
 
 pub struct LaunchArgs {
     pub socket: PathBuf,
     pub prompt: Option<String>,
     pub mask_env: Vec<String>,
+    /// A plain program, presented as a session by the server (SPEC R-SPT-21).
+    pub plain: bool,
+    /// With `plain`: on a pseudo-terminal (SPEC R-SPT-22).
+    pub pty: bool,
     pub argv: Vec<String>,
 }
 
@@ -58,6 +65,7 @@ pub fn run(args: LaunchArgs) -> Result<i32> {
             "cwd": cwd.to_string_lossy(),
             "env": secret_env(&args.mask_env),
             "prompt": args.prompt,
+            "plain": args.plain,
         }),
     );
     writeln!(control, "{launch}")?;
@@ -81,7 +89,17 @@ pub fn run(args: LaunchArgs) -> Result<i32> {
     match unsafe { fork() }.context("fork")? {
         ForkResult::Child => {
             drop(handover_write);
-            let code = keeper(control, stdio, stderr, handover_read, &args.argv);
+            let code = keeper(
+                control,
+                stdio,
+                stderr,
+                handover_read,
+                &args.argv,
+                Mode {
+                    plain: args.plain,
+                    pty: args.pty,
+                },
+            );
             std::process::exit(code);
         }
         ForkResult::Parent { .. } => {
@@ -181,6 +199,12 @@ fn foreground(control: UnixStream, handover: OwnedFd) -> Result<i32> {
                 let _ = handover.write_all(&[HANDOVER_STOP]);
                 return Ok(1);
             }
+            Some(wire::START) => {
+                let _ = handover.write_all(&[HANDOVER_START]);
+            }
+            Some(wire::INTERRUPT) => {
+                let _ = handover.write_all(&[HANDOVER_INTERRUPT]);
+            }
             _ => {}
         }
     }
@@ -230,23 +254,48 @@ extern "C" fn forward_signal(sig: i32) {
 
 /// Start the agent on the two streams and stay its parent. Returns the keeper's exit code: the
 /// agent's.
+/// How the keeper runs its program.
+#[derive(Clone, Copy)]
+struct Mode {
+    plain: bool,
+    pty: bool,
+}
+
 fn keeper(
     control: UnixStream,
     stdio: UnixStream,
     stderr: UnixStream,
     handover: OwnedFd,
     argv: &[String],
+    mode: Mode,
 ) -> i32 {
-    let stdio_out = match stdio.try_clone() {
-        Ok(s) => s,
-        Err(_) => return 1,
+    let mut handover = std::fs::File::from(handover);
+    // A plain program starts only when the server says the first prompt has arrived (SPEC
+    // R-SPT-21).
+    if mode.plain {
+        let mut byte = [0u8; 1];
+        loop {
+            match handover.read(&mut byte) {
+                Ok(1) if byte[0] == HANDOVER_START => break,
+                Ok(1) if byte[0] == HANDOVER_INTERRUPT => continue,
+                _ => return 1,
+            }
+        }
+    }
+    let child = if mode.pty {
+        spawn_on_pty(argv, stdio, stderr)
+    } else {
+        let stdio_out = match stdio.try_clone() {
+            Ok(s) => s,
+            Err(_) => return 1,
+        };
+        Command::new(&argv[0])
+            .args(&argv[1..])
+            .stdin(Stdio::from(OwnedFd::from(stdio)))
+            .stdout(Stdio::from(OwnedFd::from(stdio_out)))
+            .stderr(Stdio::from(OwnedFd::from(stderr)))
+            .spawn()
     };
-    let child = Command::new(&argv[0])
-        .args(&argv[1..])
-        .stdin(Stdio::from(OwnedFd::from(stdio)))
-        .stdout(Stdio::from(OwnedFd::from(stdio_out)))
-        .stderr(Stdio::from(OwnedFd::from(stderr)))
-        .spawn();
     let mut child = match child {
         Ok(c) => c,
         Err(err) => {
@@ -269,11 +318,18 @@ fn keeper(
     // `_spotter/stop`, from a thread: the main thread waits for the agent.
     let control_for_thread = control.try_clone();
     std::thread::spawn(move || {
-        let mut handover = std::fs::File::from(handover);
         let mut byte = [0u8; 1];
-        if matches!(handover.read(&mut byte), Ok(1)) && byte[0] == HANDOVER_STOP {
-            stop_agent(pid);
-            return;
+        // Until the foreground hands over (closing the pipe), its messages come this way.
+        loop {
+            match handover.read(&mut byte) {
+                Ok(1) if byte[0] == HANDOVER_STOP => {
+                    stop_agent(pid);
+                    return;
+                }
+                Ok(1) if byte[0] == HANDOVER_INTERRUPT => interrupt_agent(pid),
+                Ok(1) => continue,
+                _ => break,
+            }
         }
         let Ok(mut control) = control_for_thread else {
             return;
@@ -287,14 +343,16 @@ fn keeper(
             return;
         };
         for line in BufReader::new(read).lines().map_while(Result::ok) {
-            if serde_json::from_str::<Value>(&line)
+            let method = serde_json::from_str::<Value>(&line)
                 .ok()
-                .and_then(|m| m.get("method").and_then(Value::as_str).map(str::to_string))
-                .as_deref()
-                == Some(wire::STOP)
-            {
-                stop_agent(pid);
-                return;
+                .and_then(|m| m.get("method").and_then(Value::as_str).map(str::to_string));
+            match method.as_deref() {
+                Some(wire::STOP) => {
+                    stop_agent(pid);
+                    return;
+                }
+                Some(wire::INTERRUPT) => interrupt_agent(pid),
+                _ => {}
             }
         }
     });
@@ -332,6 +390,91 @@ fn detach_stdio() {
             }
         }
     }
+}
+
+/// A cancelled plain prompt: SIGINT, then SIGTERM after 5 seconds if the program still runs
+/// (SPEC R-SPT-21).
+fn interrupt_agent(pid: i32) {
+    let pid = Pid::from_raw(pid);
+    let _ = signal::kill(pid, Signal::SIGINT);
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(5));
+        if signal::kill(pid, None).is_ok() {
+            let _ = signal::kill(pid, Signal::SIGTERM);
+        }
+    });
+}
+
+/// Start `argv` on a pseudo-terminal and relay its master side over the `stdio` connection
+/// (SPEC R-SPT-22): stdout and stderr arrive merged; the `stderr` connection carries nothing.
+/// The terminal does not echo, so the prompt's text is not shown back as output; the end of the
+/// server's input becomes the terminal's end-of-file.
+fn spawn_on_pty(
+    argv: &[String],
+    stdio: UnixStream,
+    stderr: UnixStream,
+) -> std::io::Result<std::process::Child> {
+    use nix::sys::termios::{LocalFlags, SetArg, tcgetattr, tcsetattr};
+    drop(stderr);
+    let pty = nix::pty::openpty(None, None).map_err(std::io::Error::from)?;
+    let mut attrs = tcgetattr(&pty.slave).map_err(std::io::Error::from)?;
+    attrs.local_flags.remove(LocalFlags::ECHO);
+    tcsetattr(&pty.slave, SetArg::TCSANOW, &attrs).map_err(std::io::Error::from)?;
+    let slave_out = pty.slave.try_clone()?;
+    let slave_err = pty.slave.try_clone()?;
+    let child = {
+        use std::os::unix::process::CommandExt;
+        let mut cmd = Command::new(&argv[0]);
+        cmd.args(&argv[1..])
+            .stdin(Stdio::from(pty.slave))
+            .stdout(Stdio::from(slave_out))
+            .stderr(Stdio::from(slave_err));
+        // SAFETY: setsid and the controlling-terminal ioctl are async-signal-safe.
+        unsafe {
+            cmd.pre_exec(|| {
+                nix::libc::setsid();
+                nix::libc::ioctl(0, nix::libc::TIOCSCTTY, 0);
+                Ok(())
+            });
+        }
+        cmd.spawn()?
+    };
+    // The slave's descriptors are the child's now; the keeper keeps none, so the master reads
+    // end-of-file (EIO) when the program and its children close it.
+    let master_in = std::fs::File::from(pty.master);
+    let master_out = master_in.try_clone()?;
+    let socket_in = stdio.try_clone()?;
+    let socket_out = stdio;
+    std::thread::spawn(move || {
+        let mut from = master_out;
+        let mut to = socket_out;
+        let mut buf = [0u8; 8192];
+        while let Ok(n) = from.read(&mut buf) {
+            if n == 0 || to.write_all(&buf[..n]).is_err() {
+                break;
+            }
+        }
+        let _ = to.shutdown(std::net::Shutdown::Write);
+    });
+    std::thread::spawn(move || {
+        let mut from = socket_in;
+        let mut to = master_in;
+        let mut buf = [0u8; 8192];
+        let mut last = b'\n';
+        while let Ok(n) = from.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            last = buf[n - 1];
+            if to.write_all(&buf[..n]).is_err() {
+                return;
+            }
+        }
+        // End of input: the terminal's end-of-file, twice if a partial line is pending.
+        let eof: &[u8] = if last == b'\n' { b"\x04" } else { b"\x04\x04" };
+        let _ = to.write_all(eof);
+    });
+    Ok(child)
 }
 
 /// SIGTERM, then SIGKILL after 5 seconds (SPEC R-SPT-4, R-SPT-21).

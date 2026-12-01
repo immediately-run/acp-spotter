@@ -27,7 +27,7 @@ const STDOUT_CAPACITY: usize = 1024;
 const STDERR_CAPACITY: usize = 1024;
 
 /// What the agent's stdin is written through.
-type AgentStdin = Box<dyn AsyncWrite + Send + Unpin>;
+pub type AgentStdin = Box<dyn AsyncWrite + Send + Unpin>;
 
 /// How a launched agent is stopped: the server cannot signal it (SPEC R-SPT-1), so it asks the
 /// agent's keeper over the launch's control connection.
@@ -76,8 +76,20 @@ impl AgentProcess {
         let (stdout_tx, stdout_rx) = mpsc::channel(STDOUT_CAPACITY);
         let (stderr_tx, stderr_rx) = mpsc::channel(STDERR_CAPACITY);
 
-        let stdout_pump = tokio::spawn(pump_lines(stdout, stdout_tx, "stdout", PumpMode::Blocking));
-        let stderr_pump = tokio::spawn(pump_lines(stderr, stderr_tx, "stderr", PumpMode::Lossy));
+        let stdout_pump = tokio::spawn(pump_lines(
+            stdout,
+            stdout_tx,
+            "stdout",
+            PumpMode::Blocking,
+            false,
+        ));
+        let stderr_pump = tokio::spawn(pump_lines(
+            stderr,
+            stderr_tx,
+            "stderr",
+            PumpMode::Lossy,
+            false,
+        ));
 
         Ok(AgentProcess {
             owner: Owner::Spawned(child),
@@ -91,16 +103,29 @@ impl AgentProcess {
 
     /// An agent a launcher started: `stdio` is its stdin and stdout, `stderr` its stderr, both
     /// already bound to the launch (SPEC R-SPT-4). `stop_keeper` asks its keeper to stop it.
-    pub fn launched(stdio: UnixStream, stderr: UnixStream, stop_keeper: StopKeeper) -> Self {
+    ///
+    /// For a plain program (`plain`, SPEC R-SPT-21) blank lines are kept and stderr is read like
+    /// stdout, never dropped: they are the program's output, not an agent's log.
+    pub fn launched(
+        stdio: UnixStream,
+        stderr: UnixStream,
+        stop_keeper: StopKeeper,
+        plain: bool,
+    ) -> Self {
         let (stdout, stdin) = stdio.into_split();
         let (stdout_tx, stdout_rx) = mpsc::channel(STDOUT_CAPACITY);
         let (stderr_tx, stderr_rx) = mpsc::channel(STDERR_CAPACITY);
         let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
         let stdout_pump = tokio::spawn(async move {
-            pump_lines(stdout, stdout_tx, "stdout", PumpMode::Blocking).await;
+            pump_lines(stdout, stdout_tx, "stdout", PumpMode::Blocking, plain).await;
             let _ = closed_tx.send(());
         });
-        let stderr_pump = tokio::spawn(pump_lines(stderr, stderr_tx, "stderr", PumpMode::Lossy));
+        let stderr_mode = if plain {
+            PumpMode::Blocking
+        } else {
+            PumpMode::Lossy
+        };
+        let stderr_pump = tokio::spawn(pump_lines(stderr, stderr_tx, "stderr", stderr_mode, plain));
         AgentProcess {
             owner: Owner::Launched {
                 stdout_closed: Some(closed_rx),
@@ -112,6 +137,12 @@ impl AgentProcess {
             stderr_rx: Some(stderr_rx),
             stderr_pump: Some(stderr_pump),
         }
+    }
+
+    /// Take the agent's stdin, to write a plain program's input apart from the session's loop
+    /// and close it (SPEC R-SPT-21). The session writes nothing more to the agent after this.
+    pub fn take_stdin(&mut self) -> Option<AgentStdin> {
+        self.stdin.take()
     }
 
     /// Take ownership of the stdout NDJSON channel. After this returns,
@@ -276,8 +307,13 @@ where
     }
 }
 
-async fn pump_lines<R>(reader: R, tx: mpsc::Sender<Vec<u8>>, stream: &'static str, mode: PumpMode)
-where
+async fn pump_lines<R>(
+    reader: R,
+    tx: mpsc::Sender<Vec<u8>>,
+    stream: &'static str,
+    mode: PumpMode,
+    keep_empty: bool,
+) where
     R: tokio::io::AsyncRead + Unpin,
 {
     let mut reader = BufReader::new(reader);
@@ -309,7 +345,7 @@ where
                         line.pop();
                     }
                 }
-                if line.is_empty() {
+                if line.is_empty() && !keep_empty {
                     continue;
                 }
                 match mode {

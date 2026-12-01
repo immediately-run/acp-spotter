@@ -192,3 +192,22 @@ author, `_spotter/input` for other inputs, and `_spotter/request_resolved` for e
 permission request. Pending permission requests then follow, to a client that may answer them.
 `?replay=skip` leaves the replay out. `session/load` and `session/attach` with `historyPolicy`
 `full` replay the same records before their answer, whose `history` is then absent.
+
+## Plain programs
+
+SPEC R-SPT-21 and R-SPT-22; built by [SPT-8](../tickets/SPT-8.md).
+
+```sh
+acp-spotter launch --socket <runtime_dir>/local.sock --prompt-file input.txt --plain [--pty] -- make test
+```
+
+The launch carries `"plain": true`. The server answers `initialize` and `session/new` itself (the
+session id is `plain-<launch id>`) and, when the first prompt arrives, writes
+`_spotter/start` on the launch's control connection: the keeper starts the program then, with the
+prompt's text on its stdin, which then closes. Each line the program writes becomes an
+`agent_message_chunk` with `_meta.spotter.stream` `stdout` or `stderr`, journalled with that
+stream in `from`. A `session/cancel` closes stdin and writes `_spotter/interrupt`: the keeper sends
+`SIGINT`, then `SIGTERM` after 5 seconds. The prompt settles with
+`{"stopReason": "end_turn" | "cancelled", "_meta": {"spotter": {"exit": n, "signal": n}}}`, and
+`launch` exits with the program's own code. With `--pty` the program runs on a pseudo-terminal and
+its output arrives merged as `stdout`.

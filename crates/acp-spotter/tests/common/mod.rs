@@ -94,6 +94,24 @@ impl Server {
         assert!(answer.get("result").is_some(), "operator refused: {answer}");
     }
 
+    /// A plain launch (SPEC R-SPT-21) of `argv`, with `prompt` as its stdin.
+    pub fn launch_plain(&self, prompt: &str, argv: &[&str], pty: bool) -> Command {
+        let path = self.dir.join("prompt.txt");
+        std::fs::write(&path, prompt).unwrap();
+        let mut cmd = Command::new(spotter());
+        cmd.arg("launch")
+            .arg("--socket")
+            .arg(self.local())
+            .arg("--prompt-file")
+            .arg(path)
+            .arg("--plain");
+        if pty {
+            cmd.arg("--pty");
+        }
+        cmd.arg("--").args(argv);
+        cmd
+    }
+
     /// A launch of any agent command, in `cwd`.
     pub fn launch_agent(&self, prompt: &str, argv: &[&str], cwd: &Path) -> Command {
         let path = self.dir.join("prompt.txt");

@@ -83,6 +83,10 @@ struct Pending {
     prompt: Option<Vec<Value>>,
     /// The launch's secret-named environment values, for the masking list (SPEC R-SPT-5).
     secrets: Vec<String>,
+    /// A plain program, presented as a session by the server (SPEC R-SPT-21).
+    plain: bool,
+    /// The keeper's exit reports, for a plain session to settle its prompt with.
+    exits: Option<mpsc::UnboundedReceiver<Value>>,
 }
 
 impl Launcher {
@@ -467,6 +471,7 @@ impl Launcher {
         };
         let launch_id = random_hex(16)?;
         let (control_tx, control_rx) = mpsc::unbounded_channel::<String>();
+        let (exit_tx, exit_rx) = mpsc::unbounded_channel::<Value>();
         {
             let mut state = self.state.lock().await;
             let refusal = if state.session_started || state.pending.is_some() {
@@ -495,6 +500,8 @@ impl Launcher {
                 cwd: parsed.cwd,
                 prompt: parsed.prompt,
                 secrets: parsed.secrets,
+                plain: parsed.plain,
+                exits: Some(exit_rx),
             });
         }
         write_line(
@@ -515,7 +522,7 @@ impl Launcher {
 
         // The control connection: the server's lines out; the keeper's reports in.
         tokio::spawn(write_control(write, control_rx));
-        tokio::spawn(read_control(read, self.journal.clone(), pid));
+        tokio::spawn(read_control(read, self.journal.clone(), pid, exit_tx));
 
         // A launch that does not bind both streams in time is void.
         let me = Arc::clone(&self);
@@ -589,8 +596,22 @@ impl Launcher {
     }
 
     /// Both streams are bound: install the session and run the server's launch client in it.
-    async fn start_session(self: Arc<Self>, pending: Pending) -> Result<()> {
+    async fn start_session(self: Arc<Self>, mut pending: Pending) -> Result<()> {
         let control = pending.control.clone();
+        let plain = pending.plain.then(|| {
+            let start = control.clone();
+            let interrupt = control.clone();
+            crate::mux::PlainSpec {
+                session_id: format!("plain-{}", pending.id),
+                start: Arc::new(move || {
+                    let _ = start.send(wire::notification(wire::START, json!({})));
+                }),
+                interrupt: Arc::new(move || {
+                    let _ = interrupt.send(wire::notification(wire::INTERRUPT, json!({})));
+                }),
+            }
+        });
+        let exits = pending.exits.take();
         let agent = AgentProcess::launched(
             pending.stdio.expect("bound"),
             pending.stderr.expect("bound"),
@@ -598,6 +619,7 @@ impl Launcher {
             // the session closed, so a settled prompt always reaches the launcher before the stop
             // does. Asking from here, the actor's shutdown, could overtake the settlement.
             Box::new(|| {}),
+            plain.is_some(),
         );
         let (out_tx, out_rx) = crate::subscriber::outbound_channel();
         let subscriber = Subscriber::new(
@@ -625,17 +647,18 @@ impl Launcher {
         self.journal.set_mask(Arc::clone(&mask));
         let handle = match self
             .registry
-            .install_launched(
+            .install_launched(crate::mux::registry::Launched {
                 agent,
                 subscriber,
-                pending.cwd.clone(),
+                agent_cwd: pending.cwd.clone(),
                 mask,
-                Some(self.journal.clone()),
-                crate::mux::PermissionPolicy {
+                journal: Some(self.journal.clone()),
+                permissions: crate::mux::PermissionPolicy {
                     view_only: self.config.view_only,
                     wait: Duration::from_secs(self.config.permission_wait_s),
                 },
-            )
+                plain: plain.clone(),
+            })
             .await
         {
             Ok(h) => h,
@@ -648,6 +671,19 @@ impl Launcher {
             }
         };
         self.state.lock().await.session = Some((handle.clone(), control.clone()));
+        // A plain session settles its prompt with the program's exit, as the keeper reports it.
+        if plain.is_some()
+            && let Some(mut exits) = exits
+        {
+            let tx = handle.tx.clone();
+            tokio::spawn(async move {
+                while let Some(exit) = exits.recv().await {
+                    if tx.send(MuxMsg::PlainExit(exit)).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
         tokio::spawn(run_launch_client(
             handle,
             out_rx,
@@ -660,6 +696,7 @@ impl Launcher {
 }
 
 struct ParsedLaunch {
+    plain: bool,
     argv: Vec<String>,
     cwd: String,
     cwd_for_record: String,
@@ -704,6 +741,10 @@ fn parse_launch(params: &Value) -> Result<ParsedLaunch, String> {
         Some(_) => return Err("prompt must be text or an array of content blocks".into()),
     };
     Ok(ParsedLaunch {
+        plain: params
+            .get("plain")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         argv,
         cwd_for_record: cwd.clone(),
         cwd,
@@ -866,7 +907,12 @@ async fn write_control(mut write: OwnedWriteHalf, mut rx: mpsc::UnboundedReceive
 }
 
 /// The keeper's reports: claims, recorded as such (SPEC R-SPT-5).
-async fn read_control(read: tokio::net::unix::OwnedReadHalf, journal: Journal, pid: i32) {
+async fn read_control(
+    read: tokio::net::unix::OwnedReadHalf,
+    journal: Journal,
+    pid: i32,
+    exits: mpsc::UnboundedSender<Value>,
+) {
     let by = By::keeper(pid);
     let mut reader = BufReader::new(read);
     loop {
@@ -889,6 +935,9 @@ async fn read_control(read: tokio::net::unix::OwnedReadHalf, journal: Journal, p
                     }
                 };
                 tracing::info!(params = %msg["params"], "{what}");
+                if kind == jkind::AGENT_EXIT {
+                    let _ = exits.send(msg["params"].clone());
+                }
                 let mut m = msg["params"].clone();
                 m["claimed"] = json!(true);
                 if let Err(err) = journal.record(kind, None, Some(&by), m, false) {
