@@ -1,8 +1,0 @@
-{
-  "jsonrpc": "2.0",
-  "method": "rooms/peer_left",
-  "params": {
-    "roomId": "work",
-    "peerId": "phone"
-  }
-}
