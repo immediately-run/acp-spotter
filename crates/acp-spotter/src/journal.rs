@@ -84,7 +84,7 @@ impl By {
         }
     }
 
-    fn to_value(&self) -> Value {
+    pub fn to_value(&self) -> Value {
         let mut v = json!({"class": self.class, "sub": self.sub, "conn": self.conn});
         if let Some(pid) = self.pid {
             v["pid"] = json!(pid);

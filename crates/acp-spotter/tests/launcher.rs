@@ -615,3 +615,117 @@ fn a_drain_before_a_launch_ends_the_server() {
     );
     assert_eq!(answer["error"]["code"], -32602);
 }
+
+/// The first frame on `ws` that `want` accepts, within 15 seconds.
+async fn frame_where(ws: &mut Ws, what: &str, want: impl Fn(&Value) -> bool) -> Value {
+    use futures::StreamExt;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while let Ok(Some(Ok(msg))) = tokio::time::timeout_at(deadline, ws.next()).await {
+        if let tokio_tungstenite::tungstenite::Message::Text(t) = msg {
+            let v: Value = serde_json::from_str(t.as_str()).unwrap();
+            if want(&v) {
+                return v;
+            }
+        }
+    }
+    panic!("never saw {what}");
+}
+
+/// SPEC R-SPT-13 and R-SPT-8: two people prompt at once; the second waits its turn and is told
+/// so, the agent gets them one at a time in arrival order, and each sees the other's prompt
+/// echoed with its author.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_people_prompting_at_once_take_turns_and_see_each_other() {
+    let server = Server::start("queue");
+    server.open_launch_window();
+    assert_eq!(
+        run(server.launch(None, &[("MOCK_ACP_PROMPT_DELAY_MS", "400")]))
+            .status
+            .code(),
+        Some(0)
+    );
+    let port = server.port;
+    let prompt = |id: u64, text: &str| {
+        json!({"jsonrpc": "2.0", "id": id, "method": "session/prompt",
+        "params": {"sessionId": "sess-mock", "prompt": [{"type": "text", "text": text}]}})
+    };
+    let mut alice = connect_with(
+        port,
+        "mux=leg-1",
+        Some(join_frame(&join("alice", "steer", 600))),
+    )
+    .await
+    .unwrap();
+    let mut bob = connect_with(
+        port,
+        "mux=leg-1",
+        Some(join_frame(&join("bob", "steer", 600))),
+    )
+    .await
+    .unwrap();
+    // Both are attached before either prompts.
+    for ws in [&mut alice, &mut bob] {
+        send(
+            ws,
+            json!({"jsonrpc": "2.0", "id": 9, "method": "initialize",
+            "params": {"protocolVersion": 1, "clientCapabilities": {}}}),
+        )
+        .await;
+        answer_to(ws, 9).await;
+    }
+
+    send(&mut alice, prompt(1, "alpha")).await;
+    let echo = frame_where(&mut bob, "alice's echo", |v| {
+        v["params"]["update"]["sessionUpdate"] == "user_message_chunk"
+    })
+    .await;
+    assert_eq!(echo["params"]["update"]["content"]["text"], "alpha");
+    assert_eq!(
+        echo["params"]["update"]["_meta"]["spotter"]["author"]["sub"],
+        "alice"
+    );
+
+    send(&mut bob, prompt(2, "beta")).await;
+    let queued = frame_where(&mut bob, "queued", |v| v["method"] == "_spotter/queued").await;
+    assert_eq!(queued["params"], json!({"id": 2, "place": 1}));
+
+    assert_eq!(
+        answer_to(&mut alice, 1).await["result"]["stopReason"],
+        "end_turn"
+    );
+    let echo = frame_where(&mut alice, "bob's echo", |v| {
+        v["params"]["update"]["sessionUpdate"] == "user_message_chunk"
+    })
+    .await;
+    assert_eq!(echo["params"]["update"]["content"]["text"], "beta");
+    assert_eq!(
+        echo["params"]["update"]["_meta"]["spotter"]["author"]["sub"],
+        "bob"
+    );
+    assert_eq!(
+        answer_to(&mut bob, 2).await["result"]["stopReason"],
+        "end_turn"
+    );
+
+    // The agent got them one at a time, in arrival order, each from its author.
+    let prompts: Vec<(String, String)> = journal_records(&server)
+        .iter()
+        .filter(|r| r["k"] == "acp.in" && r["m"]["method"] == "session/prompt")
+        .map(|r| {
+            (
+                r["by"]["sub"].as_str().unwrap().to_string(),
+                r["m"]["params"]["prompt"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        prompts,
+        [
+            ("alice".to_string(), "alpha".to_string()),
+            ("bob".to_string(), "beta".to_string())
+        ]
+    );
+}

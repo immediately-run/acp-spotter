@@ -281,6 +281,11 @@ pub struct Masker {
 }
 
 impl Masker {
+    /// The list this masker masks with, for inputs echoed to clients (SPEC R-SPT-14).
+    pub fn list(&self) -> &MaskList {
+        &self.list
+    }
+
     pub fn new(list: std::sync::Arc<MaskList>) -> Self {
         Self {
             list,
