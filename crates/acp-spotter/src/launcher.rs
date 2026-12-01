@@ -708,8 +708,10 @@ async fn await_response(
     output: Option<&mpsc::UnboundedSender<String>>,
 ) -> Result<Value, String> {
     while let Some(msg) = out_rx.recv().await {
-        let OutMsg::Frame(bytes) = msg else {
-            return Err("the session closed".into());
+        let bytes = match msg {
+            OutMsg::Frame(bytes) => bytes,
+            OutMsg::Replay { .. } => continue,
+            OutMsg::Close { .. } => return Err("the session closed".into()),
         };
         let Ok(frame) = serde_json::from_slice::<Value>(&bytes) else {
             continue;

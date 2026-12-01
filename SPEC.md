@@ -167,7 +167,7 @@ to run; it makes a session safe to share, as far as §12 says.
 
 ## 5. Routing and the authority table
 
-- **R-SPT-12 (what reaches whom).** `built` (SPT-12, SPT-13; a joining client's replay from the journal is SPT-17's) acp-mux's routing stays: request ids rewritten per
+- **R-SPT-12 (what reaches whom).** `built` (SPT-12, SPT-13, SPT-17) acp-mux's routing stays: request ids rewritten per
   client, a response only to the client that asked, notifications fanned out, a replay for a
   joining client (`built`). Amended:
   - **From the agent, an allowlist** (`built` by SPT-12, except the configured `_`-extension
@@ -198,7 +198,7 @@ to run; it makes a session safe to share, as far as §12 says.
     forwarded `session/load` would replay the whole history to everyone. For the live session only
     (another id is answered `-32002`): `session/load` replays the session's updates to that client
     and answers with what `session/new` answered, its id aside; `session/resume` answers alone.
-    Until SPT-17 the history comes from the in-memory replay; the spawn mode still forwards them.
+    The history is the journal's (R-SPT-16); the spawn mode still forwards them.
   - acp-mux's proxy-local `session/attach` and `session/detach` (from the draft ACP proposal for
     multi-client attach, PR #533, not standard ACP) are kept as aliases of `_spotter/attach` and
     `_spotter/detach`; `after_message`, which acp-mux silently treated as `full`, is refused until
@@ -266,11 +266,17 @@ to run; it makes a session safe to share, as far as §12 says.
 
 ## 7. The journal
 
-- **R-SPT-16 (one journal, recorded once, the replay's source).** `partly` (SPT-6: one journal, each message once; the replay read from it is SPT-17) The server writes one
+- **R-SPT-16 (one journal, recorded once, the replay's source).** `built` (SPT-6: one journal, each message once; SPT-17: the replay read from it) The server writes one
   journal for its session. Each message is recorded once, at the server's edge: fan-out copies
   and replays are not recorded again. A joining client's replay is read from it: the session's
   `acp.out` notifications, the echoes and `_spotter/input`s, and the agent requests still pending
-  that the client may answer. It replaces acp-mux's replay store and in-memory replay buffer.
+  that the client may answer. It replaces acp-mux's replay store and in-memory replay buffer
+  (in the launcher mode; the spawn mode keeps them). The server queues a replay up to the
+  journal's last record when a client joins, and the client's writer streams those records from
+  disk, at the client's pace, before anything queued after it, so a long history never sits in a
+  client's queue (R-SPT-29) and a client joining mid-turn sees each update once. The pending
+  requests are offered by the server itself (R-SPT-12). `session/load` and `session/attach`'s
+  `full` history replay the same way, before their answer, which then carries no history.
 - **R-SPT-17 (the record).** `built` (SPT-6, SPT-18; `queue` with SPT-7) One JSON object per line, at most 1 MiB:
   `{"v":1,"seq":n,"t":<RFC 3339>,"s":<session id or "-">,"k":<kind>,"by":<author or null>,"from":<origin>,"m":<message>,"h":<hex>}`
   (a reader takes the keys by name; the order on disk is not fixed). `seq` counts from 1 with no

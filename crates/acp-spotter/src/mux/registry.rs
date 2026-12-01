@@ -190,7 +190,8 @@ impl MuxRegistry {
     pub fn launcher(mux_id: String, client_tool_policy: ClientToolPolicy) -> Arc<Self> {
         Arc::new(Self {
             agent_cmd: None,
-            replay_policy: ReplayTurns::Unbounded,
+            // The replay is the journal's in launcher mode (SPEC R-SPT-16): no copy in memory.
+            replay_policy: ReplayTurns::Disabled,
             // A launched session lives until it is drained or its agent ends (SPEC R-SPT-24).
             mux_ttl: None,
             client_tool_policy,

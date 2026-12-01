@@ -12,6 +12,7 @@ pub mod launch;
 pub mod launcher;
 pub mod mask;
 pub mod mux;
+pub mod replay;
 pub mod replay_store;
 pub mod server;
 pub mod subscriber;

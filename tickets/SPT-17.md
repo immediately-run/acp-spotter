@@ -1,9 +1,10 @@
 ---
 id: SPT-17
 title: SPT-17 — A joining client's replay is read from the journal; acp-mux's in-memory replay retires in launcher mode
-status: available
+status: done
 depends_on: [SPT-6, SPT-14]
 description: Serve a joining client's replay, and session/attach's history, from the journal in launcher mode, retiring acp-mux's unbounded in-memory replay buffer and replay store there.
+updated: 2026-12-01
 ---
 
 **Brief:** split from SPT-6 while building it (2026-12-01): the journal is written and followed, but a joining client's replay still comes from acp-mux's in-memory buffer. The owner's standing instruction for Spotter: "continue working without asking for permission", notifying only of major architectural decisions or Fieldhouse integration questions.
@@ -36,8 +37,10 @@ A client joining after a turn sees the turn; one joining mid-turn sees the start
 
 ### Exit criteria
 
-- [ ] The tests pass; clippy and fmt clean; R-SPT-16 marked built.
+- [x] The tests pass; clippy and fmt clean; R-SPT-16 marked built.
 
 ## Status
 
 _filed 2026-12-01._
+
+_2026-12-01: done._
