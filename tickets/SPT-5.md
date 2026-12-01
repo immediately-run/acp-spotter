@@ -2,6 +2,7 @@
 id: SPT-5
 title: "SPT-5 — Masking before anything leaves: the streaming masker, with Baton's R-BTN-144 list"
 status: done
+prs: [https://github.com/immediately-run/acp-spotter/pull/6]
 depends_on: [SPT-2, SPT-3]
 description: Mask every string Spotter sends to a client, replays or journals, per session as one stream with a hold-back, using the configured literals, the secret-named variables of each launch's environment, and the bearer and PEM patterns, shared with Baton's R-BTN-144 through common fixtures.
 assignee: Claude
