@@ -66,6 +66,12 @@ See [SPEC.md](SPEC.md) for the rules and their status. In short:
 - **Desktop applications** (Zed, Mirador) are **not tested yet**: each answers `session/new`
   differently on attach (SPEC R-SPT-12), so each is to be tried and recorded here.
 
+## Releases
+
+Tagged releases (`v0.1.0`; `v0.1.0-rc.1` makes a pre-release) carry static Linux binaries for
+x86_64 and aarch64, their SHA-256 sums, LICENSE and `THIRD-PARTY-NOTICES.html`, the licence of
+every crate built into them (`.github/workflows/release.yml`, `about.toml`).
+
 ## Build and run
 
 ```sh

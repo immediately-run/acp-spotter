@@ -40,7 +40,7 @@ The release workflow run once on a pre-release tag: binaries build, their sums m
 
 ### Exit criteria
 
-- [ ] Public.
+- [x] Public.
 - [ ] Registered as a Baton arena; the coordinator in `.dibber/config.json`.
 - [ ] CI's actions pinned; `dibber check` in CI.
 - [ ] A release workflow merged, and one pre-release made with it.
@@ -48,3 +48,5 @@ The release workflow run once on a pre-release tag: binaries build, their sums m
 ## Status
 
 _filed 2026-12-01._
+
+_2026-12-02: the owner chose, in a Claude Code session: Baton tracks the board only (no courses, no runner legs), the owner registers the arena with their own admin key, and releases go to GitHub only (no crates.io). The repository was already public. The PR prepares everything an agent may: `.baton/baton.json`, `baton-sync.yml` (off until `BATON_ENABLED`), the coordinator in `.dibber/config.json`, CI's actions pinned to commits with `dibber check`, and the release workflow with `cargo-about`'s notices; the owner reviews and merges it, registers the arena, sets `BATON_ENABLED`, and pushes the first pre-release tag. The notices' test is every crate built into the release binaries (135, all listed); `Cargo.lock` also names optional crates no enabled feature builds._
