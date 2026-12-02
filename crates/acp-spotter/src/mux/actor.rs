@@ -67,6 +67,8 @@ pub enum MuxMsg {
     },
     AgentStdoutLine(Vec<u8>),
     AgentStderrLine(Vec<u8>),
+    /// The agent's stderr reached its end; every line before it has been sent.
+    AgentStderrEnded,
     AgentDied,
     ExtensionWake(Vec<u8>),
     /// The keeper's report of a plain program's exit (SPEC R-SPT-21).
@@ -175,8 +177,10 @@ struct PlainState {
     spec: PlainSpec,
     prompted: bool,
     cancelled: bool,
-    /// The program's output has ended (its stdout reached end-of-file).
+    /// The program's stdout reached end-of-file.
     eof: bool,
+    /// Its stderr did too: its output has ended only when both have.
+    stderr_eof: bool,
     /// The keeper's report of the program's exit (a claim, SPEC R-SPT-5).
     exit: Option<Value>,
     /// The prompt's text, to write to the program's stdin and close it.
@@ -323,6 +327,7 @@ impl MuxCore {
                 prompted: false,
                 cancelled: false,
                 eof: false,
+                stderr_eof: false,
                 exit: None,
                 input: None,
                 close_input: false,
@@ -1034,10 +1039,11 @@ impl MuxCore {
         let Some(plain) = self.plain.as_mut() else {
             return false;
         };
-        if !plain.eof && plain.exit.is_none() {
+        let output_ended = plain.eof && plain.stderr_eof;
+        if !output_ended && plain.exit.is_none() {
             return false;
         }
-        if !(plain.eof && plain.exit.is_some()) {
+        if !(output_ended && plain.exit.is_some()) {
             let since = *plain.half_ended_at.get_or_insert(now);
             if now < since + PLAIN_SETTLE_WAIT {
                 return false;
@@ -1912,6 +1918,9 @@ pub fn spawn_mux_with_extension(
                     return;
                 }
             }
+            // Sent after the last line, so a session waiting for its program's output to end
+            // has read all of stderr (SPEC R-SPT-21).
+            let _ = tx_stderr.send(MuxMsg::AgentStderrEnded).await;
         });
     }
 
@@ -2061,6 +2070,15 @@ async fn run_mux(
                         if mux.core.plain_try_settle(Instant::now()) {
                             end_plain(&mut mux.core);
                             break;
+                        }
+                    }
+                    MuxMsg::AgentStderrEnded => {
+                        if let Some(plain) = mux.core.plain.as_mut() {
+                            plain.stderr_eof = true;
+                            if mux.core.plain_try_settle(Instant::now()) {
+                                end_plain(&mut mux.core);
+                                break;
+                            }
                         }
                     }
                     MuxMsg::PlainExit(exit) => {
