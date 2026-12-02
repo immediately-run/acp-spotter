@@ -181,3 +181,25 @@ fn a_buffering_tool_streams_only_on_a_pty() {
         "with a pty the first line came only {with}s early"
     );
 }
+
+/// The prompt settles only once stderr has ended too: a burst of stderr right before the exit is
+/// all shown, none lost to a race between the two streams.
+#[test]
+fn every_stderr_line_is_shown_before_the_prompt_settles() {
+    let server = Server::start("plain-stderr-burst");
+    server.open_launch_window();
+    let out = run(server.launch_plain(
+        "",
+        &[
+            "sh",
+            "-c",
+            "echo done; i=0; while [ $i -lt 2000 ]; do echo err$i >&2; i=$((i+1)); done",
+        ],
+        false,
+    ));
+    let printed = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0));
+    let shown = printed.lines().filter(|l| l.starts_with("err")).count();
+    assert_eq!(shown, 2000, "only {shown} of 2000 stderr lines were shown");
+    assert!(printed.contains("err1999"));
+}
