@@ -7,5 +7,24 @@
     "acp-spotter": "immediately-run/acp-spotter",
     "baton": "immediately-run/baton",
     "fieldhouse": "immediately-run/fieldhouse"
-  }
+  },
+  "courses": [
+    {
+      "id": "create-pr",
+      "version": 1,
+      "min_worker_version": 1,
+      "skill": "baton-create-pr",
+      "step_kinds": [
+        "implement",
+        "review",
+        "fix",
+        "adjudicate",
+        "merge"
+      ],
+      "report_horizon_h": 6,
+      "branch_pattern": "claude/{ticket}-*",
+      "protocol_files": [],
+      "source": "github/immediately-run/baton/d8f10fc047785fb2fa4e7794b6a71eab937edd0a/create-pr"
+    }
+  ]
 }
