@@ -26,5 +26,6 @@
       "protocol_files": [],
       "source": "github/immediately-run/baton/d8f10fc047785fb2fa4e7794b6a71eab937edd0a/create-pr"
     }
-  ]
+  ],
+  "default_course": "create-pr"
 }
