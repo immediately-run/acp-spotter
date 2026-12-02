@@ -1,0 +1,82 @@
+# Copied from immediately-run/baton's own baton-sync.yml (SPT-1), its actions pinned to commits.
+name: baton sync
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  # A backstop for a missed trigger (§7.1): a run that finds nothing new posts nothing.
+  schedule:
+    - cron: '*/15 * * * *'
+permissions:
+  id-token: write
+  contents: read
+  pull-requests: read
+  checks: read
+# One run at a time, one pending (§7.1): runs never race for observation numbers.
+concurrency:
+  group: baton-sync
+  cancel-in-progress: false
+jobs:
+  sync:
+    # Off until the repository variable BATON_ENABLED is 'true' — set once the repository is
+    # registered with Baton (§7.1), so an unregistered repository's pushes fail nothing.
+    if: vars.BATON_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      # The CLI's version is pinned: a release changes nothing here until this ref moves.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: immediately-run/baton
+          ref: d8f10fc047785fb2fa4e7794b6a71eab937edd0a
+          path: .baton-cli
+      - run: npm ci --prefix .baton-cli
+      # --latest main: after its observation number the run reads the newest main, so a slow
+      # run for an older push still posts the newest board (§7.1 step 2).
+      # `tee` keeps the CLI's own output for the annotation step below; `pipefail` keeps its
+      # exit code, so a failed sync still fails this step.
+      - id: sync
+        timeout-minutes: 10
+        run: |
+          set -o pipefail
+          node .baton-cli/cli/baton.mjs repo sync --latest main 2>&1 | tee sync.log
+        env:
+          # The sync reads every repository a live ticket names in `repos:`. Every repository
+          # `.baton/baton.json` maps is public, so the Actions token reads them all; a private one
+          # added later needs BATON_GITHUB_READ_TOKEN, a fine-grained read-only token, as in
+          # baton's own baton-sync.yml. Never name it BATON_SYNC_TOKEN: the CLI sends that
+          # variable to Baton as its bearer.
+          GITHUB_TOKEN: ${{ secrets.BATON_GITHUB_READ_TOKEN || secrets.GITHUB_TOKEN }}
+      # B-89: a run that posted nothing is an annotation, never a green check — a held board
+      # from another run's reading in flight (`busy`), or any failed post. The step above
+      # fails on a failed post, so this runs even then (`!cancelled()`). A `busy` run over a CLI
+      # without `--busy-retry` (this repository's pin) still exits 0; here it is the warning
+      # that keeps it from looking posted. The retry and its flag arrive with the pin.
+      - name: A sync that posted nothing is not a success
+        if: ${{ !cancelled() }}
+        run: |
+          # The outcome is any `baton: <outcome> at <sha>` line, matched anywhere — never only at
+          # the start of a line: a copy the step's own log prefixes, or a retry's line that opens
+          # the same way, sits beside the one `tee` wrote, so the last such line is the outcome.
+          # The `[0-9a-f]` demands the sha the outcome line names, which a trace or a retry's
+          # line has not (B-89).
+          outcome="$(grep -oE 'baton: [a-z][a-z:-]* at [0-9a-f]' sync.log | tail -n 1 | cut -d' ' -f2)"
+          case "$outcome" in
+            advanced|confirmed)
+              echo "::notice title=baton sync::the board is posted — $outcome" ;;
+            held)
+              echo "::warning title=baton sync held::a force post was refused into holding; nothing was posted" ;;
+            busy|busy:again)
+              echo "::warning title=baton sync held::another run's reading was in flight (R-BTN-62); this run posted nothing. A stale reading lapses ten idle minutes after it was handed out, and a dispatch within that window is refused again — dispatch baton-sync.yml once the ten minutes have lapsed" ;;
+            "")
+              # No outcome line: the sync step failed before the CLI ended a sync (npm ci, the
+              # checkout), so its log is the one that says why.
+              echo "::error title=baton sync failed::the sync ended no sync, so it posted nothing; see the sync step's log" ;;
+            *)
+              echo "::error title=baton sync failed::the run posted nothing (outcome: $outcome); see the sync step's log" ;;
+          esac

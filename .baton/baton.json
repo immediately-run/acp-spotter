@@ -1,0 +1,11 @@
+{
+  "baton_url": "https://baton.immediately.run",
+  "items": "tickets",
+  "ticket_prefix": "SPT",
+  "project": "acp-spotter",
+  "repos": {
+    "acp-spotter": "immediately-run/acp-spotter",
+    "baton": "immediately-run/baton",
+    "fieldhouse": "immediately-run/fieldhouse"
+  }
+}

@@ -1,0 +1,52 @@
+# Releases (SPT-1): on a version tag, static Linux binaries with their SHA-256 sums, LICENSE and
+# the dependencies' licence notices, attached to a GitHub release. A tag with a suffix
+# (v0.1.0-rc.1) makes a pre-release. Nothing is published anywhere else.
+name: release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The tag is the crate's version
+        run: |
+          version="$(grep -m1 '^version' crates/acp-spotter/Cargo.toml | cut -d'"' -f2)"
+          tag="${GITHUB_REF_NAME#v}"
+          [ "${tag%%-*}" = "$version" ] || { echo "::error::tag $GITHUB_REF_NAME is not version $version"; exit 1; }
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable, 2026-12-02
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
+        with:
+          tool: cross,cargo-about
+      - name: Build static binaries
+        run: |
+          mkdir -p dist
+          for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+            cross build --release --locked -p acp-spotter --bin acp-spotter --target "$target"
+            name="acp-spotter-${GITHUB_REF_NAME}-${target}"
+            mkdir -p "dist/$name"
+            cp "target/$target/release/acp-spotter" LICENSE README.md "dist/$name/"
+            tar -C dist -czf "dist/$name.tar.gz" "$name"
+          done
+      # Every dependency's licence travels with the binaries; cargo-about fails on a licence
+      # about.toml does not accept.
+      - name: Third-party notices
+        run: |
+          cargo about generate --locked --fail about.hbs -o dist/THIRD-PARTY-NOTICES.html
+          for dir in dist/acp-spotter-*/; do cp dist/THIRD-PARTY-NOTICES.html "$dir"; done
+          for dir in dist/acp-spotter-*/; do
+            name="$(basename "$dir")"
+            tar -C dist -czf "dist/$name.tar.gz" "$name"
+          done
+      - name: Sums
+        run: cd dist && sha256sum *.tar.gz THIRD-PARTY-NOTICES.html > SHA256SUMS
+      - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        with:
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          files: |
+            dist/*.tar.gz
+            dist/THIRD-PARTY-NOTICES.html
+            dist/SHA256SUMS
