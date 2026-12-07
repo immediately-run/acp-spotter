@@ -1,10 +1,11 @@
 ---
 id: SPT-1
 title: "SPT-1 — The repository's owner steps: public, registered as a Baton arena, CI pinned, releases with third-party notices"
-status: available
+status: done
 depends_on: []
 tags: [OP]
 description: "What only an owner can do for acp-spotter: make it public, register it as a Baton arena with a Dibber coordinator, review the CI workflow inherited from acp-mux and pin its actions, and approve a release workflow that ships binaries with the dependencies' licence notices."
+updated: 2026-12-07
 ---
 
 **Brief:** the owner, 2026-12-01 (in a Claude Code session): "I'd fork acp-mux as spotter ( with proper attribution, of course), add what we need, and release it. Under the same MIT license." and "Public is fine. acp-spotter Is a good name for disambiguating".
@@ -54,3 +55,5 @@ _2026-12-02: the owner chose, in a Claude Code session: Baton tracks the board o
 _2026-12-03: done: the owner registered the arena and set `BATON_ENABLED`; the first sync posted the board once Baton's `create-pr` course was added (#21); CI's actions are pinned and `dibber check` runs (#19, CI green on `main`). The release workflow is merged (#19). Left for the owner: the first pre-release (`v0.1.0-rc.1`), which this ticket's last criterion asks for and FLDH-82 needs as a binary to pin, and telling acp-mux's author (step 5)._
 
 _2026-12-07: `v0.1.0-rc.1` failed in cross (an old glibc in its image); the build moved to cargo-zigbuild (#24), and `v0.1.0-rc.2` released: two static musl binaries, `SHA256SUMS` (checked), LICENSE and the notices. Every exit criterion is met; step 5, telling acp-mux's author, is the owner's and is left before closing._
+
+_2026-12-07: done: the owner told acp-mux's author about the fork by email, offering back what is generic and, privately first, the agent-output weakness Spotter inherited (SPEC §13)._
