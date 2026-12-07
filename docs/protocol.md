@@ -165,7 +165,7 @@ dropped when its connection closes, and every waiting prompt is refused `-33001`
 SPEC R-SPT-10, R-SPT-12 and R-SPT-32; built by [SPT-13](../tickets/SPT-13.md). The agent's
 `session/request_permission` is offered only to the clients that may answer it: steer persons and
 the operator, and in the spawn mode every client but the launch's own. A client the table allows
-that joins later is offered what is still pending. The first answer wins; the agent gets that one
+that joins later is offered what is still pending, after its first session answer. The first answer wins; the agent gets that one
 and no other, and every other client gets:
 
 ```json
@@ -185,13 +185,22 @@ is answered `-32002`. `_spotter/attach` and `_spotter/detach` are acp-mux's `ses
 
 ## A joining client's replay
 
-SPEC R-SPT-16; built by [SPT-17](../tickets/SPT-17.md). In launcher mode a client that joins
-receives, before anything live, the journal's records up to the moment it joined, as the live
-session showed them: the agent's `session/update` notifications, each prompt echoed with its
+SPEC R-SPT-16; built by [SPT-17](../tickets/SPT-17.md) and [SPT-21](../tickets/SPT-21.md). In
+launcher mode a client that joins receives nothing from the session until its first session
+answer. It then receives, before anything live, the journal's records up to that moment, as the
+live session showed them: the agent's `session/update` notifications, each prompt echoed with its
 author, `_spotter/input` for other inputs, and `_spotter/request_resolved` for each answered
 permission request. Pending permission requests then follow, to a client that may answer them.
-`?replay=skip` leaves the replay out. `session/load` and `session/attach` with `historyPolicy`
-`full` replay the same records before their answer, whose `history` is then absent.
+
+| First session request | The replay |
+|---|---|
+| `session/new` | after its answer |
+| `session/load`, or `session/attach` with `historyPolicy` `full` | before its answer, whose `history` is then absent |
+| `session/resume`, or `session/attach` with no history | none: the answer alone, then live |
+
+A connection is replayed once; a later session request replays nothing. `?replay=skip` leaves the
+replay out. A stock ACP client (`initialize`, then `session/new`) therefore sees the history
+after it knows its session, never before.
 
 ## Plain programs
 

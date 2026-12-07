@@ -348,13 +348,13 @@ impl MuxCore {
             return Err(AttachError::PeerIdInUse);
         }
         let suppress_legacy_replay = subscriber.suppress_legacy_replay;
+        let mut subscriber = subscriber;
         // In launcher mode the replay is the journal's, streamed by the client's writer up to
-        // where the journal stands now; nothing is held in memory for it (SPEC R-SPT-16).
-        if let Some(marker) = self.replay_marker()
-            && !suppress_legacy_replay
-            && subscriber.peer_id != crate::launcher::LAUNCH_PEER_ID
-        {
-            let _ = subscriber.outbound.send(marker);
+        // where the journal stands when it is sent; nothing is held in memory for it (SPEC
+        // R-SPT-16). It is sent with the connection's first session answer, not here, and
+        // nothing from the session reaches the connection before it ([SPT-21](../../../../tickets/SPT-21.md)).
+        if self.journal.is_some() && subscriber.peer_id != crate::launcher::LAUNCH_PEER_ID {
+            subscriber.awaiting_session = true;
         }
         let snapshot: Vec<ReplayEntry> = if suppress_legacy_replay || self.journal.is_some() {
             Vec::new()
@@ -408,16 +408,46 @@ impl MuxCore {
             }
         }
         // A newcomer the table allows to answer is offered the requests still pending (SPEC
-        // R-SPT-16, R-SPT-32).
-        if let Some(sub) = self.subscribers.get(&peer_id)
-            && eligible_for_permissions(&peer_id, sub)
+        // R-SPT-16, R-SPT-32); in launcher mode, with its first session answer instead.
+        self.offer_pending(&peer_id);
+        Ok(())
+    }
+
+    /// Offer `peer_id` the permission requests still pending, if the table allows it to answer.
+    fn offer_pending(&self, peer_id: &str) {
+        if let Some(sub) = self.subscribers.get(peer_id)
+            && eligible_for_permissions(peer_id, sub)
             && !self.permissions.view_only
         {
             for (_, frame) in &self.pending_permissions {
                 let _ = sub.outbound.send(OutMsg::Frame(frame.clone()));
             }
         }
-        Ok(())
+    }
+
+    /// A connection's first session answer, in launcher mode ([SPT-21](../../../../tickets/SPT-21.md);
+    /// SPEC R-SPT-16): its replay (unless it asked for none, or `replay` is false because the
+    /// answer's own history policy said so), then live fan-out from here on, then the permission
+    /// requests still pending that it may answer. Called before the answer for `session/load`
+    /// and a full `session/attach` (history first), after it for `session/new` and
+    /// `session/resume`. The replay goes up to the journal's last record now, and everything
+    /// fanned out later follows it on the same channel, so each record reaches it once.
+    fn release(&mut self, peer_id: &str, replay: bool) -> bool {
+        let marker = self.replay_marker();
+        let Some(sub) = self.subscribers.get_mut(peer_id) else {
+            return false;
+        };
+        if !sub.awaiting_session {
+            return false;
+        }
+        sub.awaiting_session = false;
+        if replay
+            && !sub.suppress_legacy_replay
+            && let Some(marker) = marker
+        {
+            let _ = sub.outbound.send(marker);
+        }
+        true
     }
 
     fn detach(&mut self, ext: &mut dyn MuxExtension, peer_id: &str) {
@@ -776,6 +806,9 @@ impl MuxCore {
             "session/new" => {
                 if let Some(result) = self.session_new_cache.clone() {
                     self.send_result_response(peer_id, req.id, result);
+                    if self.release(peer_id, true) {
+                        self.offer_pending(peer_id);
+                    }
                     return;
                 }
             }
@@ -892,13 +925,12 @@ impl MuxCore {
             );
             return;
         }
-        if req.method == "session/load"
-            && let Some(marker) = self.replay_marker()
-        {
-            if let Some(sub) = self.subscribers.get(peer_id) {
-                let _ = sub.outbound.send(marker);
-            }
-        } else if req.method == "session/load" {
+        // In launcher mode a connection's history is sent once, with its first session answer
+        // ([SPT-21](../../../../tickets/SPT-21.md)): before a first `session/load`'s answer; never for
+        // `session/resume`, which answers alone; and not again for a later one.
+        let launcher = self.journal.is_some();
+        let released = launcher && self.release(peer_id, req.method == "session/load");
+        if !launcher && req.method == "session/load" {
             let frames: Vec<Bytes> = self
                 .replay_log
                 .iter()
@@ -919,6 +951,9 @@ impl MuxCore {
             obj.remove("sessionId");
         }
         self.send_result_response(peer_id, req.id, result);
+        if released {
+            self.offer_pending(peer_id);
+        }
     }
 
     /// A plain session's own answers (SPEC R-SPT-21): `initialize` and `session/new` made up by
@@ -942,6 +977,9 @@ impl MuxCore {
                 self.canonical_session_id = Some(session);
                 self.session_new_cache = Some(result.clone());
                 self.send_result_response(peer_id, req.id, result);
+                if self.release(peer_id, true) {
+                    self.offer_pending(peer_id);
+                }
             }
             _ => {
                 if plain.prompted {
@@ -1090,7 +1128,7 @@ impl MuxCore {
     fn send_to_others(&self, except: &str, frame: &Value) {
         let bytes = Bytes::from(frame.to_string());
         for (peer, sub) in &self.subscribers {
-            if peer != except {
+            if peer != except && !sub.awaiting_session {
                 let _ = sub.outbound.send(OutMsg::Frame(bytes.clone()));
             }
         }
@@ -1506,6 +1544,11 @@ impl MuxCore {
             ext.on_prompt_settled(&mut MuxCtx::new(self), mux_id, &resp);
         }
 
+        let answered_session = resp.error.is_none()
+            && matches!(
+                pending.handshake,
+                Some(HandshakeKind::SessionNew) | Some(HandshakeKind::SessionLoad { .. })
+            );
         if resp.error.is_none()
             && let Some(handshake) = pending.handshake.as_ref()
         {
@@ -1522,6 +1565,10 @@ impl MuxCore {
             if !bytes.is_empty() {
                 self.send_to(&pending.peer_id, Bytes::from(bytes));
             }
+        }
+        // A session the agent answered is the asker's first session answer too (SPT-21).
+        if answered_session && self.release(&pending.peer_id, true) {
+            self.offer_pending(&pending.peer_id);
         }
         self.send_next_prompt(ext);
     }
@@ -1635,6 +1682,9 @@ impl MuxCore {
             return;
         }
         let connected_clients = self.connected_clients();
+        // In launcher mode an attach is a session answer like any other: the connection's first
+        // gets its history once, a later one none ([SPT-21](../../../../tickets/SPT-21.md)).
+        let mut released = false;
         let history = match effective_policy {
             HistoryPolicy::None => None,
             // In launcher mode the history is the journal's, replayed to the client before the
@@ -1642,11 +1692,7 @@ impl MuxCore {
             HistoryPolicy::Full | HistoryPolicy::FullLineage | HistoryPolicy::AfterMessage
                 if self.journal.is_some() =>
             {
-                if let (Some(marker), Some(sub)) =
-                    (self.replay_marker(), self.subscribers.get(peer_id))
-                {
-                    let _ = sub.outbound.send(marker);
-                }
+                released = self.release(peer_id, true);
                 None
             }
             HistoryPolicy::Full | HistoryPolicy::FullLineage | HistoryPolicy::AfterMessage => {
@@ -1665,9 +1711,17 @@ impl MuxCore {
             history,
             extra: Default::default(),
         };
+        if self.journal.is_some() && !released {
+            released = self.release(peer_id, false);
+        }
         ext.on_attach(&mut MuxCtx::new(self), peer_id, &params, &mut result);
         match serde_json::to_value(result) {
-            Ok(value) => self.send_result_response(peer_id, req.id, value),
+            Ok(value) => {
+                self.send_result_response(peer_id, req.id, value);
+                if released {
+                    self.offer_pending(peer_id);
+                }
+            }
             Err(err) => {
                 tracing::error!(error = %err, "failed to serialize session/attach result");
                 self.send_error_response(
@@ -1781,6 +1835,9 @@ impl MuxCore {
             }
         }
         for (peer_id, sub) in &self.subscribers {
+            if sub.awaiting_session {
+                continue;
+            }
             if sub.outbound.send(OutMsg::Frame(frame.clone())).is_err() {
                 tracing::debug!(%peer_id, "subscriber dropped during broadcast");
             }
@@ -1790,6 +1847,9 @@ impl MuxCore {
 
     fn fanout(&mut self, frame: Bytes) {
         self.subscribers.retain(|peer_id, sub| {
+            if sub.awaiting_session {
+                return true;
+            }
             match sub.outbound.send(OutMsg::Frame(frame.clone())) {
                 Ok(()) => true,
                 Err(_) => {
@@ -2362,6 +2422,11 @@ fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
 /// Whether a client is offered the agent's permission requests (SPEC R-SPT-32): a steer person
 /// or the operator; in the spawn mode, any client but the server's own launch client.
 fn eligible_for_permissions(peer: &str, sub: &Subscriber) -> bool {
+    // Offered only once the connection has its session (SPT-21); until then it does not count
+    // as attending either.
+    if sub.awaiting_session {
+        return false;
+    }
     match &sub.authority {
         Some(who) => who.steers(),
         None => peer != crate::launcher::LAUNCH_PEER_ID,

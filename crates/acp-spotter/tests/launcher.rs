@@ -670,15 +670,9 @@ async fn two_people_prompting_at_once_take_turns_and_see_each_other() {
     )
     .await
     .unwrap();
-    // Both are attached before either prompts.
+    // Both have their session before either prompts.
     for ws in [&mut alice, &mut bob] {
-        send(
-            ws,
-            json!({"jsonrpc": "2.0", "id": 9, "method": "initialize",
-            "params": {"protocolVersion": 1, "clientCapabilities": {}}}),
-        )
-        .await;
-        answer_to(ws, 9).await;
+        open_session(ws).await;
     }
 
     send(&mut alice, prompt(1, "alpha")).await;
@@ -844,6 +838,11 @@ async fn a_client_joining_after_a_turn_sees_it_from_the_journal() {
     )
     .await
     .unwrap();
+    let (early, _) = open_session(&mut ws).await;
+    assert!(
+        early.is_empty(),
+        "nothing before the session answer: {early:?}"
+    );
     let got = frames_until_quiet(&mut ws, Duration::from_millis(800)).await;
     assert_eq!(chunk_texts(&got, "user_message_chunk"), ["first words"]);
     let echo = got
@@ -881,6 +880,7 @@ async fn a_client_joining_mid_turn_sees_every_update_once() {
     )
     .await
     .unwrap();
+    open_session(&mut sam).await;
     send(&mut sam, prompt(1, "one")).await;
     // Vera joins while the first turn is still running.
     tokio::time::sleep(Duration::from_millis(250)).await;
@@ -891,6 +891,11 @@ async fn a_client_joining_mid_turn_sees_every_update_once() {
     )
     .await
     .unwrap();
+    let (early, _) = open_session(&mut vera).await;
+    assert!(
+        early.is_empty(),
+        "nothing before the session answer: {early:?}"
+    );
     assert_eq!(
         answer_to(&mut sam, 1).await["result"]["stopReason"],
         "end_turn"
@@ -954,4 +959,101 @@ fn the_operator_prompts_on_its_own_socket() {
     assert_eq!(prompt["by"]["conn"], "operator#0");
     // A control connection beside it still works.
     server.open_launch_window_expect_refused();
+}
+
+/// [SPT-21](../../../tickets/SPT-21.md), SPEC R-SPT-16: a stock client's resume, `initialize`
+/// then `session/load`, gets the history once, before the load's answer, and nothing before it
+/// asks; a later `session/load` or `session/new` on the same connection replays nothing again.
+#[tokio::test(flavor = "multi_thread")]
+async fn session_load_replays_the_history_once_before_its_answer() {
+    let server = Server::start("replay-load");
+    server.open_launch_window();
+    assert_eq!(
+        run(server.launch(Some("first words"), &[])).status.code(),
+        Some(0)
+    );
+    let mut ws = connect_with(
+        server.port,
+        "mux=leg-1",
+        Some(join_frame(&join("vera", "view", 600))),
+    )
+    .await
+    .unwrap();
+    send(
+        &mut ws,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": 1, "clientCapabilities": {}}}),
+    )
+    .await;
+    let (early, _) = frames_to_answer(&mut ws, 1).await;
+    assert!(
+        early.is_empty(),
+        "nothing before a session answer: {early:?}"
+    );
+    let load = |id: u64| {
+        json!({"jsonrpc": "2.0", "id": id, "method": "session/load",
+        "params": {"sessionId": "sess-mock", "cwd": "/", "mcpServers": []}})
+    };
+    send(&mut ws, load(2)).await;
+    let (history, answer) = frames_to_answer(&mut ws, 2).await;
+    assert!(answer.get("result").is_some(), "{answer}");
+    assert_eq!(chunk_texts(&history, "user_message_chunk"), ["first words"]);
+    assert_eq!(
+        chunk_texts(&history, "agent_message_chunk").len(),
+        1,
+        "{history:?}"
+    );
+    let after = frames_until_quiet(&mut ws, Duration::from_millis(500)).await;
+    assert!(after.is_empty(), "the history is not sent again: {after:?}");
+
+    send(&mut ws, load(3)).await;
+    let (again, _) = frames_to_answer(&mut ws, 3).await;
+    assert!(again.is_empty(), "a second load replays nothing: {again:?}");
+    send(
+        &mut ws,
+        json!({"jsonrpc": "2.0", "id": 4, "method": "session/new",
+        "params": {"cwd": "/", "mcpServers": []}}),
+    )
+    .await;
+    frames_to_answer(&mut ws, 4).await;
+    let after = frames_until_quiet(&mut ws, Duration::from_millis(500)).await;
+    assert!(after.is_empty(), "nor does a later session/new: {after:?}");
+}
+
+/// [SPT-21](../../../tickets/SPT-21.md), SPEC R-SPT-12: a permission request pending when a
+/// steer client joins is offered to it after its session answer, never before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pending_permission_is_offered_after_the_session_answer() {
+    let server = Server::start("replay-pending");
+    server.open_launch_window();
+    // The launch's turn stays open, its permission request pending, while the client joins.
+    let mut launch = server.launch(
+        Some("first words"),
+        &[
+            ("MOCK_ACP_EMIT_PERMISSION", "1"),
+            ("MOCK_ACP_PROMPT_DELAY_MS", "3000"),
+        ],
+    );
+    let mut launch = launch.spawn().unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let mut ws = connect_with(
+        server.port,
+        "mux=leg-1",
+        Some(join_frame(&join("sam", "steer", 600))),
+    )
+    .await
+    .unwrap();
+    let (early, answer) = open_session(&mut ws).await;
+    assert!(
+        early.is_empty(),
+        "nothing before the session answer: {early:?}"
+    );
+    assert_eq!(answer["result"]["sessionId"], "sess-mock");
+    let offered = frame_where(&mut ws, "the pending request", |v| {
+        v["method"] == "session/request_permission"
+    })
+    .await;
+    assert_eq!(offered["params"]["toolCall"]["title"], "demo_tool");
+    let _ = launch.kill();
+    let _ = launch.wait();
 }
