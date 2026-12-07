@@ -1,11 +1,12 @@
 ---
 id: SPT-21
 title: SPT-21 — A connection's replay is sent with its session answer, once
-status: in-progress
+status: done
 depends_on: []
 description: In launcher mode, hold a connection's replay and live fan-out until its first session answer (session/new, load, resume or attach), and send the replay exactly once, so stock ACP clients see the history they would otherwise wipe or receive twice.
 updated: 2026-12-07
 assignee: Claude
+prs: [https://github.com/immediately-run/acp-spotter/pull/27]
 ---
 
 **Brief:** the owner, 2026-12-07, in a Claude Code session on the leg page's web client (Fieldhouse FLDH-83, which adopts ACP UI): asked to file and build the Spotter prerequisite that session found, "Please do both".
@@ -61,3 +62,5 @@ End to end in launcher mode: a client that joins mid-turn and logs every frame s
 _filed 2026-12-07._
 
 _2026-12-07: claimed by Claude._
+
+_2026-12-07: done, https://github.com/immediately-run/acp-spotter/pull/27._
