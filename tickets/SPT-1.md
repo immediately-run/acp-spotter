@@ -56,4 +56,4 @@ _2026-12-03: done: the owner registered the arena and set `BATON_ENABLED`; the f
 
 _2026-12-07: `v0.1.0-rc.1` failed in cross (an old glibc in its image); the build moved to cargo-zigbuild (#24), and `v0.1.0-rc.2` released: two static musl binaries, `SHA256SUMS` (checked), LICENSE and the notices. Every exit criterion is met; step 5, telling acp-mux's author, is the owner's and is left before closing._
 
-_2026-12-07: done: the owner told acp-mux's author about the fork by email, offering back what is generic and, privately first, the agent-output weakness Spotter inherited (SPEC §13).
+_2026-12-07: done: the owner told acp-mux's author about the fork by email, offering back what is generic and, privately first, the agent-output weakness Spotter inherited (SPEC §13)._
