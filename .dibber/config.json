@@ -5,7 +5,7 @@
     "next": [
       "npx",
       "--yes",
-      "@immediately-run/baton@0.1.5",
+      "@immediately-run/baton@0.1.8",
       "tickets",
       "next",
       "ticket-<prefix>",
