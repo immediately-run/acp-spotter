@@ -243,6 +243,44 @@ pub async fn answer_to(ws: &mut Ws, id: u64) -> Value {
     panic!("no answer to request {id}");
 }
 
+/// Read frames until one answers request `id`, returning every frame before it and the answer.
+pub async fn frames_to_answer(ws: &mut Ws, id: u64) -> (Vec<Value>, Value) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let mut before = Vec::new();
+    while let Ok(Some(Ok(msg))) = tokio::time::timeout_at(deadline, ws.next()).await {
+        if let Message::Text(text) = msg {
+            let v: Value = serde_json::from_str(text.as_str()).unwrap();
+            if v.get("id").and_then(Value::as_u64) == Some(id) && v.get("method").is_none() {
+                return (before, v);
+            }
+            before.push(v);
+        }
+    }
+    panic!("no answer to request {id}");
+}
+
+/// What a stock ACP client does first: `initialize` (id 9001), then `session/new` (id 9002).
+/// Returns every frame that arrived before the `session/new` answer, and the answer; the
+/// connection's replay follows it ([SPT-21](../../../tickets/SPT-21.md)).
+pub async fn open_session(ws: &mut Ws) -> (Vec<Value>, Value) {
+    send(
+        ws,
+        json!({"jsonrpc": "2.0", "id": 9001, "method": "initialize",
+        "params": {"protocolVersion": 1, "clientCapabilities": {}}}),
+    )
+    .await;
+    let (mut before, _) = frames_to_answer(ws, 9001).await;
+    send(
+        ws,
+        json!({"jsonrpc": "2.0", "id": 9002, "method": "session/new",
+        "params": {"cwd": "/", "mcpServers": []}}),
+    )
+    .await;
+    let (more, answer) = frames_to_answer(ws, 9002).await;
+    before.extend(more);
+    (before, answer)
+}
+
 pub async fn send(ws: &mut Ws, v: Value) {
     use futures::SinkExt;
     ws.send(Message::Text(v.to_string().into())).await.unwrap();

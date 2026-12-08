@@ -160,6 +160,10 @@ pub struct Subscriber {
     /// What this client may send, in launcher mode ([SPT-4](../../../tickets/SPT-4.md); SPEC
     /// R-SPT-32). `None` keeps acp-mux's behaviour: spawn mode, and the server's own launch client.
     pub authority: Option<Arc<Authority>>,
+    /// In launcher mode, a connection that has not yet had its first session answer: nothing
+    /// from the session reaches it until then, when its replay is sent, once
+    /// ([SPT-21](../../../tickets/SPT-21.md); SPEC R-SPT-16). Set by the actor at attach.
+    pub(crate) awaiting_session: bool,
 }
 
 impl Subscriber {
@@ -177,6 +181,7 @@ impl Subscriber {
             suppress_legacy_replay,
             outbound,
             authority: None,
+            awaiting_session: false,
         }
     }
 

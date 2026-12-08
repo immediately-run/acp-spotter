@@ -188,7 +188,8 @@ to run; it makes a session safe to share, as far as §12 says.
   - **Agent requests go to whom §5's table says**, and are resolved by the first eligible answer.
     The others are told with `_spotter/request_resolved` (`{"id", "by", "outcome"}`; `by` is the
     answerer, or `{"class": "spotter", "reason"}` when the server answered). A client the table
-    allows that joins while a request is pending is offered it then. When the server forwards
+    allows that joins while a request is pending is offered it after its first session answer
+    (R-SPT-16), and until then does not count as attending. When the server forwards
     `session/cancel`, it answers every pending `session/request_permission` of the session
     `cancelled` itself, as ACP v1 requires of a client.
   - **A permission request with no eligible client connected** waits `permission_wait_s` **(owner)**
@@ -268,17 +269,24 @@ to run; it makes a session safe to share, as far as §12 says.
 
 ## 7. The journal
 
-- **R-SPT-16 (one journal, recorded once, the replay's source).** `built` (SPT-6: one journal, each message once; SPT-17: the replay read from it) The server writes one
+- **R-SPT-16 (one journal, recorded once, the replay's source).** `built` (SPT-6: one journal, each message once; SPT-17: the replay read from it; SPT-21: sent with the session answer, once) The server writes one
   journal for its session. Each message is recorded once, at the server's edge: fan-out copies
   and replays are not recorded again. A joining client's replay is read from it: the session's
   `acp.out` notifications, the echoes and `_spotter/input`s, and the agent requests still pending
   that the client may answer. It replaces acp-mux's replay store and in-memory replay buffer
-  (in the launcher mode; the spawn mode keeps them). The server queues a replay up to the
-  journal's last record when a client joins, and the client's writer streams those records from
-  disk, at the client's pace, before anything queued after it, so a long history never sits in a
-  client's queue (R-SPT-29) and a client joining mid-turn sees each update once. The pending
-  requests are offered by the server itself (R-SPT-12). `session/load` and `session/attach`'s
-  `full` history replay the same way, before their answer, which then carries no history.
+  (in the launcher mode; the spawn mode keeps them). In the launcher mode nothing from the
+  session reaches a connection, whatever its transport, before its first session answer: no
+  update, echo, `_spotter/*` notification or agent request, so a stock ACP client, which learns
+  its session from that answer, never receives the history before it can place it. At that
+  answer the server queues a replay up to the journal's last record, and the client's writer
+  streams those records from disk, at the client's pace, before anything queued after it, so a
+  long history never sits in a client's queue (R-SPT-29) and a client joining mid-turn sees each
+  update once. The replay follows the answer to a first `session/new`; it comes before the answer
+  to a first `session/load`, or a first `session/attach` with a `full` history, which then carries
+  no history; a first `session/resume`, or an attach with no history, answers alone (ACP's resume
+  does not replay). A connection is replayed once: a later session answer replays nothing. The
+  pending requests the connection may answer are offered by the server itself (R-SPT-12), after
+  the answer. `?replay=skip` leaves the replay out. The launch's own client is never held.
 - **R-SPT-17 (the record).** `built` (SPT-6, SPT-18; `queue` with SPT-7) One JSON object per line, at most 1 MiB:
   `{"v":1,"seq":n,"t":<RFC 3339>,"s":<session id or "-">,"k":<kind>,"by":<author or null>,"from":<origin>,"m":<message>,"h":<hex>}`
   (a reader takes the keys by name; the order on disk is not fixed). `seq` counts from 1 with no
