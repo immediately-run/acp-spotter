@@ -7,8 +7,9 @@ Errors use Spotter's codes (SPEC R-SPT-28): `-33001` not permitted, `-33002` bus
 invalid launch or hello, `-32601` method not found.
 
 Both sockets live in the configuration's `runtime_dir`: `operator.sock` and `local.sock`, mode
-0660. The server checks every peer's uid (`SO_PEERCRED`) before reading a byte: the operator
-socket accepts root and the configured operator uids, the local socket only the agent's uid.
+0660. Each path must fit a Unix socket address, at most 107 bytes on Linux (SPEC R-SPT-26). The
+server checks every peer's uid (`SO_PEERCRED`) before reading a byte: the operator socket accepts
+root and the configured operator uids, the local socket only the agent's uid.
 
 ## Operator socket
 

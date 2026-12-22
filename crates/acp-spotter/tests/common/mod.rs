@@ -36,30 +36,41 @@ impl Drop for Server {
     }
 }
 
+/// A directory for one server, with its configuration written and nothing started. `run` is the
+/// `runtime_dir` within it.
+pub fn configure(name: &str, run: &str) -> (PathBuf, u16, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("spotter-launcher-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join(run)).unwrap();
+    std::fs::create_dir_all(dir.join("journal")).unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let uid = nix::unistd::geteuid().as_raw();
+    let config = format!(
+        "mode = \"launcher\"\nmux_id = \"leg-1\"\nnonce = \"{}\"\nissued_at = 1764583200\nboundary = false\nagent_uid = {uid}\nruntime_dir = \"{}\"\njournal_dir = \"{}\"\nlisten = \"127.0.0.1:{port}\"\n[join_keys]\nk1 = \"{}\"\n[masking]\nliterals = [\"configured-literal-0001\"]\n",
+        "ab".repeat(32),
+        dir.join(run).display(),
+        dir.join("journal").display(),
+        join_key_public(),
+    );
+    let path = dir.join("spotter.toml");
+    std::fs::write(&path, config).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    (dir, port, path)
+}
+
 impl Server {
     pub fn start(name: &str) -> Server {
-        let dir =
-            std::env::temp_dir().join(format!("spotter-launcher-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("run")).unwrap();
-        std::fs::create_dir_all(dir.join("journal")).unwrap();
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let uid = nix::unistd::geteuid().as_raw();
-        let config = format!(
-            "mode = \"launcher\"\nmux_id = \"leg-1\"\nnonce = \"{}\"\nissued_at = 1764583200\nboundary = false\nagent_uid = {uid}\nruntime_dir = \"{}\"\njournal_dir = \"{}\"\nlisten = \"127.0.0.1:{port}\"\n[join_keys]\nk1 = \"{}\"\n[masking]\nliterals = [\"configured-literal-0001\"]\n",
-            "ab".repeat(32),
-            dir.join("run").display(),
-            dir.join("journal").display(),
-            join_key_public(),
-        );
-        let path = dir.join("spotter.toml");
-        std::fs::write(&path, config).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let child = Command::new(spotter())
+        Server::start_by(name, Command::new(spotter()))
+    }
+
+    /// Start the server with `command`, which runs `acp-spotter` with the arguments it is given.
+    pub fn start_by(name: &str, mut command: Command) -> Server {
+        let (dir, port, path) = configure(name, "run");
+        let child = command
             .args(["serve", "--config"])
             .arg(&path)
             .stdout(Stdio::null())
@@ -288,7 +299,12 @@ pub async fn send(ws: &mut Ws, v: Value) {
 
 /// Every record of the server's journal, in order.
 pub fn journal_records(server: &Server) -> Vec<Value> {
-    let mut segments: Vec<PathBuf> = std::fs::read_dir(server.dir.join("journal"))
+    journal_records_in(&server.dir)
+}
+
+/// The records of the journal in a server's directory, none when it wrote no segment.
+pub fn journal_records_in(dir: &Path) -> Vec<Value> {
+    let mut segments: Vec<PathBuf> = std::fs::read_dir(dir.join("journal"))
         .unwrap()
         .map(|e| e.unwrap().path())
         .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))

@@ -8,7 +8,7 @@ use acp_spotter::config::LauncherConfig;
 use acp_spotter::join::JoinVerifier;
 use acp_spotter::journal::{self, Journal};
 use acp_spotter::launch;
-use acp_spotter::launcher::Launcher;
+use acp_spotter::launcher::{Launcher, Sockets};
 use acp_spotter::mask::MaskList;
 use acp_spotter::mux::MuxRegistry;
 use acp_spotter::server;
@@ -175,8 +175,12 @@ async fn serve_launcher(path: std::path::PathBuf) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(config.listen)
         .await
         .with_context(|| format!("bind {}", config.listen))?;
+    // Everything the server listens on is bound before the journal starts, so a server that
+    // cannot listen leaves no journal (SPEC R-SPT-19). The port comes first: when another server
+    // holds it, that server's socket files are not replaced.
+    let sockets = Sockets::bind(&config)?;
     tracing::info!(addr = %config.listen, mux = %config.mux_id, boundary = config.boundary, "acp-spotter serving in launcher mode");
-    // The journal, before anything else happens (SPEC §7): its first record says what this run is.
+    // The journal, before anything is served (SPEC §7): its first record says what this run is.
     let nonce = journal::unhex(&config.nonce).context("nonce")?;
     let config_bytes = std::fs::read(&path).context("read the configuration again")?;
     let journal = Journal::create(
@@ -205,12 +209,18 @@ async fn serve_launcher(path: std::path::PathBuf) -> Result<()> {
         }),
         true,
     )?;
-    let launcher = Launcher::new(Arc::clone(&config), registry, journal);
-    tokio::select! {
-        r = axum::serve(listener, app) => r.context("http listener")?,
-        r = launcher.serve() => r?,
+    let launcher = Launcher::new(Arc::clone(&config), registry, journal.clone());
+    let served = tokio::select! {
+        r = axum::serve(listener, app) => r.context("http listener"),
+        r = launcher.serve(sockets) => r,
+    };
+    // From `spotter.start` on, the server does not exit without `spotter.end` (SPEC R-SPT-19).
+    if let Err(err) = &served
+        && let Err(journal_err) = journal.end_failed(&format!("{err:#}"))
+    {
+        tracing::error!(error = %journal_err, "could not end the journal");
     }
-    Ok(())
+    served
 }
 
 /// acp-mux's spawn mode, for local use.

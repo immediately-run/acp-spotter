@@ -303,6 +303,24 @@ impl Journal {
         self.inner.lock().expect("journal").seq
     }
 
+    /// End the journal of a server that is about to exit on a failure: a `note` with the reason,
+    /// then `spotter.end` (SPEC R-SPT-19). A journal that has ended is left as it is.
+    pub fn end_failed(&self, reason: &str) -> Result<()> {
+        let mut w = self.inner.lock().expect("journal");
+        if w.ended {
+            return Ok(());
+        }
+        let note = json!({"note": format!("the server failed: {reason}")});
+        w.append(kind::NOTE, None, None, note, false)?;
+        w.append(
+            kind::END,
+            None,
+            None,
+            json!({"reason": "server failed"}),
+            true,
+        )
+    }
+
     /// Append a record. `masked` says `m` is masked already (the agent's output); otherwise it is
     /// masked here. An error means the journal has failed and the session must fail closed.
     pub fn record(
@@ -890,6 +908,21 @@ mod tests {
         assert!(failed);
         assert!(j.failure().is_some());
         assert!(j.record(kind::NOTE, None, None, json!({}), true).is_err());
+    }
+
+    #[test]
+    fn a_failed_server_ends_its_journal_once() {
+        let d = dir("endfailed");
+        let j = Journal::create(&d, "leg-1", &nonce(), Arc::new(MaskList::default())).unwrap();
+        start(&j);
+        j.end_failed("no more files").unwrap();
+        assert!(j.ended());
+        // Ended already, by a drain or by this: nothing is added.
+        j.end_failed("again").unwrap();
+        let kinds: Vec<Value> = records(&d).iter().map(|r| r["k"].clone()).collect();
+        assert_eq!(kinds, ["spotter.start", "note", "spotter.end"]);
+        assert_eq!(verify(&d, None).unwrap(), (3, true));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

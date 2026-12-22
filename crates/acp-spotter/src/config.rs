@@ -17,6 +17,12 @@ pub const MASK_LITERAL_MIN_BYTES: usize = 8;
 pub const MASK_LITERAL_MAX_BYTES: usize = 64 * 1024;
 pub const MASK_LITERALS_MAX: usize = 1024;
 
+/// The longest path a Unix socket can be bound to, in bytes (SPEC R-SPT-26): `sun_path`, less the
+/// NUL that ends it. 107 on Linux.
+pub const SOCKET_PATH_MAX: usize = std::mem::size_of::<nix::libc::sockaddr_un>()
+    - std::mem::offset_of!(nix::libc::sockaddr_un, sun_path)
+    - 1;
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LauncherConfig {
@@ -189,6 +195,15 @@ impl LauncherConfig {
                 return Err(refuse("agent_uid is also an operator uid"));
             }
         }
+        for socket in [self.operator_socket(), self.local_socket()] {
+            let len = socket.as_os_str().len();
+            if len > SOCKET_PATH_MAX {
+                return Err(refuse(format!(
+                    "runtime_dir is too long: {} is {len} bytes, and a Unix socket's path is at most {SOCKET_PATH_MAX}",
+                    socket.display()
+                )));
+            }
+        }
         for (kid, key) in &self.join_keys {
             crate::join::decode_key(key).map_err(|e| refuse(format!("join key {kid:?}: {e}")))?;
         }
@@ -350,6 +365,23 @@ mod tests {
         c.masking.literals = vec!["short".into()];
         refused(&c, euid, "under 8 bytes");
         assert!(base(dir).check_values(euid).is_ok());
+    }
+
+    #[test]
+    fn a_runtime_dir_too_long_for_its_sockets_is_refused() {
+        // `/operator.sock` is the longer of the two names.
+        let longest = SOCKET_PATH_MAX - "/operator.sock".len();
+        let mut c = base(Path::new("/nonexistent"));
+        c.runtime_dir = PathBuf::from(format!("/{}", "r".repeat(longest - 1)));
+        assert_eq!(c.operator_socket().as_os_str().len(), SOCKET_PATH_MAX);
+        assert!(c.check_values(999).is_ok());
+        // The limit is the one the standard library enforces when it binds.
+        assert!(std::os::unix::net::SocketAddr::from_pathname(c.operator_socket()).is_ok());
+        c.runtime_dir = PathBuf::from(format!("/{}", "r".repeat(longest)));
+        refused(&c, 999, "runtime_dir is too long");
+        refused(&c, 999, "operator.sock");
+        refused(&c, 999, &format!("at most {SOCKET_PATH_MAX}"));
+        assert!(std::os::unix::net::SocketAddr::from_pathname(c.operator_socket()).is_err());
     }
 
     #[test]
