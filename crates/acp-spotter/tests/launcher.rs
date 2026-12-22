@@ -623,21 +623,6 @@ fn a_drain_before_a_launch_ends_the_server() {
     assert_eq!(answer["error"]["code"], -32602);
 }
 
-/// The first frame on `ws` that `want` accepts, within 15 seconds.
-async fn frame_where(ws: &mut Ws, what: &str, want: impl Fn(&Value) -> bool) -> Value {
-    use futures::StreamExt;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    while let Ok(Some(Ok(msg))) = tokio::time::timeout_at(deadline, ws.next()).await {
-        if let tokio_tungstenite::tungstenite::Message::Text(t) = msg {
-            let v: Value = serde_json::from_str(t.as_str()).unwrap();
-            if want(&v) {
-                return v;
-            }
-        }
-    }
-    panic!("never saw {what}");
-}
-
 /// SPEC R-SPT-13 and R-SPT-8: two people prompt at once; the second waits its turn and is told
 /// so, the agent gets them one at a time in arrival order, and each sees the other's prompt
 /// echoed with its author.
@@ -794,18 +779,6 @@ async fn person_slots_are_capped_and_the_operator_still_gets_in() {
     assert_eq!(close_code_of(late).await, Some(CloseCode::Library(4429)));
     server.open_launch_window();
     drop(idle);
-}
-
-/// Every frame `ws` gets within `quiet` of the last one.
-async fn frames_until_quiet(ws: &mut Ws, quiet: Duration) -> Vec<Value> {
-    use futures::StreamExt;
-    let mut got = Vec::new();
-    while let Ok(Some(Ok(msg))) = tokio::time::timeout(quiet, ws.next()).await {
-        if let tokio_tungstenite::tungstenite::Message::Text(t) = msg {
-            got.push(serde_json::from_str(t.as_str()).unwrap());
-        }
-    }
-    got
 }
 
 fn chunk_texts(frames: &[Value], kind: &str) -> Vec<String> {

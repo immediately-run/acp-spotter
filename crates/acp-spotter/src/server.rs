@@ -507,8 +507,8 @@ async fn ws_out_task(
                     tracing::warn!(%mux, %peer_id, error = %err, "non-UTF8 agent stdout line; dropped");
                 }
             },
-            OutMsg::Replay { dir, upto } => {
-                if let Err(err) = replay_from_journal(&mut ws_sink, &dir, upto).await {
+            OutMsg::Replay { dir, upto, v2 } => {
+                if let Err(err) = replay_from_journal(&mut ws_sink, &dir, upto, v2).await {
                     tracing::debug!(%mux, %peer_id, error = %err, "ws_out: replay ended");
                     return;
                 }
@@ -535,8 +535,9 @@ async fn replay_from_journal(
     ws_sink: &mut SplitSink<WebSocket, Message>,
     dir: &std::path::Path,
     upto: u64,
+    v2: Option<crate::replay_v2::Wanted>,
 ) -> anyhow::Result<()> {
-    let mut reader = crate::replay::Reader::new(dir, upto)?;
+    let mut reader = crate::replay::Reader::new(dir, upto, v2)?;
     while let Some(frame) = reader.next().await? {
         ws_sink
             .send(Message::Text(frame.to_string().into()))

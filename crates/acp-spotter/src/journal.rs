@@ -197,6 +197,8 @@ pub mod kind {
     pub const CONN_OPEN: &str = "conn.open";
     pub const CONN_CLOSE: &str = "conn.close";
     pub const PERM_RESOLVED: &str = "perm.resolved";
+    /// ACP v2: the agent inserted a prompt as the user message `messageId`, `by` its author.
+    pub const PROMPT_INSERTED: &str = "prompt.inserted";
     pub const NOTE: &str = "note";
 }
 

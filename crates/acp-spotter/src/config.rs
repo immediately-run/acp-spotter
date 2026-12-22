@@ -60,6 +60,10 @@ pub struct LauncherConfig {
     /// `_`-extension notifications from the agent that may reach clients (SPEC R-SPT-12).
     #[serde(default)]
     pub allowed_extension_notifications: Vec<String>,
+    /// Speak ACP v2 with an agent and clients that negotiate it (SPEC R-SPT-25). Off, the server
+    /// is a v1 multiplexer exactly.
+    #[serde(default)]
+    pub acp_v2: bool,
     /// The journal's cap, and agent stderr's budget within it (SPEC R-SPT-19).
     #[serde(default = "default_journal_cap")]
     pub journal_cap_bytes: u64,
@@ -297,6 +301,7 @@ mod tests {
 
     fn base(dir: &Path) -> LauncherConfig {
         LauncherConfig {
+            acp_v2: false,
             mode: "launcher".into(),
             mux_id: "leg-1".into(),
             nonce: "ab".repeat(32),

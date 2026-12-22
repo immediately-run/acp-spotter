@@ -38,6 +38,11 @@ impl Drop for Server {
 
 impl Server {
     pub fn start(name: &str) -> Server {
+        Self::start_with(name, "")
+    }
+
+    /// A server whose configuration also has `keys`, lines of TOML.
+    pub fn start_with(name: &str, keys: &str) -> Server {
         let dir =
             std::env::temp_dir().join(format!("spotter-launcher-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -50,7 +55,7 @@ impl Server {
             .port();
         let uid = nix::unistd::geteuid().as_raw();
         let config = format!(
-            "mode = \"launcher\"\nmux_id = \"leg-1\"\nnonce = \"{}\"\nissued_at = 1764583200\nboundary = false\nagent_uid = {uid}\nruntime_dir = \"{}\"\njournal_dir = \"{}\"\nlisten = \"127.0.0.1:{port}\"\n[join_keys]\nk1 = \"{}\"\n[masking]\nliterals = [\"configured-literal-0001\"]\n",
+            "mode = \"launcher\"\nmux_id = \"leg-1\"\nnonce = \"{}\"\nissued_at = 1764583200\nboundary = false\nagent_uid = {uid}\nruntime_dir = \"{}\"\njournal_dir = \"{}\"\nlisten = \"127.0.0.1:{port}\"\n{keys}\n[join_keys]\nk1 = \"{}\"\n[masking]\nliterals = [\"configured-literal-0001\"]\n",
             "ab".repeat(32),
             dir.join("run").display(),
             dir.join("journal").display(),
@@ -257,6 +262,31 @@ pub async fn frames_to_answer(ws: &mut Ws, id: u64) -> (Vec<Value>, Value) {
         }
     }
     panic!("no answer to request {id}");
+}
+
+/// The first frame on `ws` that `want` accepts, within 15 seconds.
+pub async fn frame_where(ws: &mut Ws, what: &str, want: impl Fn(&Value) -> bool) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while let Ok(Some(Ok(msg))) = tokio::time::timeout_at(deadline, ws.next()).await {
+        if let Message::Text(t) = msg {
+            let v: Value = serde_json::from_str(t.as_str()).unwrap();
+            if want(&v) {
+                return v;
+            }
+        }
+    }
+    panic!("never saw {what}");
+}
+
+/// Every frame `ws` gets within `quiet` of the last one.
+pub async fn frames_until_quiet(ws: &mut Ws, quiet: Duration) -> Vec<Value> {
+    let mut got = Vec::new();
+    while let Ok(Some(Ok(msg))) = tokio::time::timeout(quiet, ws.next()).await {
+        if let Message::Text(t) = msg {
+            got.push(serde_json::from_str(t.as_str()).unwrap());
+        }
+    }
+    got
 }
 
 /// What a stock ACP client does first: `initialize` (id 9001), then `session/new` (id 9002).

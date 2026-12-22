@@ -27,6 +27,8 @@ pub enum OutMsg {
     Replay {
         dir: std::path::PathBuf,
         upto: u64,
+        /// What an ACP v2 client is sent of it; `None` under v1.
+        v2: Option<crate::replay_v2::Wanted>,
     },
 }
 
@@ -164,6 +166,17 @@ pub struct Subscriber {
     /// from the session reaches it until then, when its replay is sent, once
     /// ([SPT-21](../../../tickets/SPT-21.md); SPEC R-SPT-16). Set by the actor at attach.
     pub(crate) awaiting_session: bool,
+    /// How far the connection's own ACP v2 `initialize` has come; unused in a v1 session.
+    pub(crate) negotiated: Negotiated,
+}
+
+/// A connection's version negotiation, in a session that speaks ACP v2 (SPEC R-SPT-25).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Negotiated {
+    NotYet,
+    /// `initialize` succeeded, and may be repeated until another request is made.
+    Open,
+    Fixed,
 }
 
 impl Subscriber {
@@ -182,6 +195,7 @@ impl Subscriber {
             outbound,
             authority: None,
             awaiting_session: false,
+            negotiated: Negotiated::NotYet,
         }
     }
 
