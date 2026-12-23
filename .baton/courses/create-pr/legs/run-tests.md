@@ -2,12 +2,18 @@
 
 No agent runs this leg — no model, no session, nothing to instruct. Baton's own stub finds the
 ticket's PR branch in the home repository (the course's branch pattern), fetches its head, and
-runs the repository's test script there (`npm run <test_script>`, the course file's
-`test_script`, default `test`) in a scratch worktree, bounded and non-interactive, once: the
+runs the repository’s test command in a scratch worktree, bounded and non-interactive, once: the
 script's exit is the gate's whole verdict. Green advances to the review round; red routes to
 `fix` — never back to `implement` — and the marker names the failing script and its last lines,
 so the log alone says what failed. The home checkout's own branch and working tree are never
-touched; its `node_modules` is linked into the worktree when it has one.
+touched. For npm commands, the leg links the checkout’s `node_modules` when present.
+
+Set `test_command` in the repository’s pinned `.baton/baton.json` to an array of the
+executable and its arguments. The runner passes each argument literally without a shell.
+Use `"test_command": ["cargo", "test"]` for Rust or `"test_command": ["npm", "run", "test:unit"]`
+for a TypeScript package with a `test:unit` script. Omitting the field keeps
+`npm run <test_script>`, where the course’s `test_script` defaults to `test`.
+An invalid array fails the leg before any verdict. Only npm commands use npm dependency setup.
 
 What you will see of it:
 
@@ -28,8 +34,8 @@ What you will see of it:
 - **several PRs at home** — the gate cannot choose one: the ticket is listed under Needs you
   (`run-tests-unreachable`) instead of looping; the owner answers `skip` through Baton to waive
   the gate for that ticket.
-- **no verdict** — npm that cannot start, or a kill the gate's own bound did not send, fails the
-  leg without a marker; a timeout or output past the bound is red, named.
+- **no verdict** — a command that cannot start, or a kill the gate's own bound did not send, fails the
+  leg without a marker; a timeout produces no marker. Excess output is red.
 
-A repository that runs its tests differently replaces this leg's run, never its close:
+For custom logic beyond selecting the command, override the run function with
 `npx baton repo init --course create-pr --override run-tests`.

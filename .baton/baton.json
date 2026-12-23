@@ -1,5 +1,6 @@
 {
   "baton_url": "https://baton.immediately.run",
+  "test_command": ["cargo", "test"],
   "items": "tickets",
   "ticket_prefix": "SPT",
   "project": "acp-spotter",

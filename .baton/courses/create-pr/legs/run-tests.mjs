@@ -167,9 +167,20 @@ async function run(ctx) {
     rmSync(dir, { recursive: true, force: true });
   }
 }
-function verdictOf(cwd, script) {
+function testCommand(value, script) {
+  const argv = value === undefined ? ['npm', 'run', script] : value;
+  if (!Array.isArray(argv) || !argv.length || !argv.every(arg => typeof arg === 'string' && arg.trim() && !/[\0\r\n]/.test(arg))) {
+    throw new Error('test_command must be a nonempty array of nonblank strings');
+  }
+  const [executable, ...args] = argv;
+  const npm = executable === 'npm';
+  const npmScript = npm && args.length === 2 && args[0] === 'run' ? args[1] : undefined;
+  return { executable, args, npm, npmScript, label: argv.join(' ') };
+}
+
+function verdictOf(cwd, command) {
   try {
-    execFileSync2("npm", ["run", script], {
+    execFileSync2(command.executable, command.args, {
       cwd,
       encoding: "utf8",
       timeout: RUN_TESTS_TIMEOUT_MS,
@@ -181,15 +192,15 @@ function verdictOf(cwd, script) {
     return { tests: "green" };
   } catch (e) {
     const tail = [String(e?.stdout ?? ""), String(e?.stderr ?? "")].join("\n").split("\n").map((l) => l.trimEnd()).filter((l) => l.trim() !== "").slice(-20).join("\n");
-    const named = (why) => ({ tests: "red", tail: "npm run " + script + " " + why + (tail ? "; its last lines:\n" + tail : "; it printed nothing") });
-    const setup = (why) => new Error("npm run " + script + " " + why + " \u2014 the tests never ran: no verdict, no marker" + (tail ? "; its last lines:\n" + tail : ""));
+    const named = (why) => ({ tests: "red", tail: command.label + " " + why + (tail ? "; its last lines:\n" + tail : "; it printed nothing") });
+    const setup = (why) => new Error(command.label + " " + why + " \u2014 the tests never ran: no verdict, no marker" + (tail ? "; its last lines:\n" + tail : ""));
     if (e?.code === "ETIMEDOUT") throw setup("outlived the gate\u2019s bound of " + Math.round(RUN_TESTS_TIMEOUT_MS / 1e3) + " s (a suite that needs longer raises it in its own copy of this leg)");
     if (e?.code === "ENOBUFS") return named("printed more than " + OUTPUT_MAX + " bytes");
     if (e?.status === 126 || e?.status === 127) throw setup("exited " + e.status + ", a command its script names could not be run (not found, or not executable)");
-    if (/\bMissing script:/.test(String(e?.stderr ?? ""))) throw setup("has no such script in package.json");
+    if (command.npm && /\bMissing script:/.test(String(e?.stderr ?? ""))) throw setup("has no such script in package.json");
     if (typeof e?.status === "number") return named("exited " + e.status);
-    if (e?.signal) throw new Error("npm run " + script + " was killed by " + e.signal + ", which the gate did not send \u2014 no verdict, no marker");
-    throw new Error("npm run " + script + " could not run (" + (e?.code ?? e?.message ?? String(e)) + ") \u2014 no verdict, no marker");
+    if (e?.signal) throw new Error(command.label + " was killed by " + e.signal + ", which the gate did not send \u2014 no verdict, no marker");
+    throw new Error(command.label + " could not run (" + (e?.code ?? e?.message ?? String(e)) + ") \u2014 no verdict, no marker");
   }
 }
 async function standard(ctx) {
@@ -211,6 +222,9 @@ async function standard(ctx) {
     settings = JSON.parse(show(".baton/baton.json"));
   } catch {
   }
+  const signed = ctx.signed_control?.agent_command;
+  const control = signed ? JSON.parse(gitRun(["-C", ctx.checkout, "show", signed + ":.baton/baton.json"], { maxBuffer: 1024 * 1024 })) : settings;
+  const command = testCommand(control.test_command, script);
   const entry = (Array.isArray(settings.courses) ? settings.courses : []).find((c) => c && c.id === "create-pr") ?? {};
   const id = bareTicketId(ctx.ticket);
   const wanted = matchPatterns([entry.branch_pattern ?? DEFAULT_BRANCH_PATTERN, entry.previous_branch_pattern].filter((p) => typeof p === "string" && p !== "")).map((p) => p.replace(/\{ticket\}/g, id));
@@ -233,24 +247,26 @@ async function standard(ctx) {
   const branch = branches[0];
   gitRun(["-C", ctx.checkout, "fetch", "-q", "--no-tags", "origin", "refs/heads/" + branch]);
   const tested = gitRun(["-C", ctx.checkout, "rev-parse", "FETCH_HEAD"]).trim();
-  if (process.env.BATON_VERBOSE) process.stderr.write("baton: create-pr/run-tests ticket " + ctx.ticket.id + ": npm run " + script + " on " + branch + " at " + tested.slice(0, 10) + " (" + station + ")\n");
+  if (process.env.BATON_VERBOSE) process.stderr.write("baton: create-pr/run-tests ticket " + ctx.ticket.id + ": " + command.label + " on " + branch + " at " + tested.slice(0, 10) + " (" + station + ")\n");
   const dir = mkdtempSync(join(tmpdir(), "baton-run-tests-"));
   const tree = join(dir, "tree");
   let verdict;
   try {
     gitRun(["-C", ctx.checkout, "worktree", "add", "-q", "--detach", tree, tested]);
-    const modules = join(ctx.checkout, "node_modules");
-    if (existsSync(modules) && !existsSync(join(tree, "node_modules"))) symlinkSync(modules, join(tree, "node_modules"), "dir");
-    let pkg = {};
-    try {
-      pkg = JSON.parse(readFileSync(join(tree, "package.json"), "utf8"));
-    } catch {
+    if (command.npm) {
+      const modules = join(ctx.checkout, "node_modules");
+      if (existsSync(modules) && !existsSync(join(tree, "node_modules"))) symlinkSync(modules, join(tree, "node_modules"), "dir");
+      let pkg = {};
+      try {
+        pkg = JSON.parse(readFileSync(join(tree, "package.json"), "utf8"));
+      } catch {
+      }
+      const declared = ["dependencies", "devDependencies"].some((k) => pkg && typeof pkg[k] === "object" && pkg[k] !== null && Object.keys(pkg[k]).length > 0);
+      if (declared && !existsSync(join(tree, "node_modules"))) {
+        throw new Error(command.label + " cannot run: " + branch + " declares dependencies and neither the tested tree nor the home checkout has node_modules \u2014 install them where the leg runs (npm ci); the tests never ran: no verdict, no marker");
+      }
     }
-    const declared = ["dependencies", "devDependencies"].some((k) => pkg && typeof pkg[k] === "object" && pkg[k] !== null && Object.keys(pkg[k]).length > 0);
-    if (declared && !existsSync(join(tree, "node_modules"))) {
-      throw new Error("npm run " + script + " cannot run: " + branch + " declares dependencies and neither the tested tree nor the home checkout has node_modules \u2014 install them where the leg runs (npm ci); the tests never ran: no verdict, no marker");
-    }
-    verdict = verdictOf(tree, script);
+    verdict = verdictOf(tree, command);
   } finally {
     try {
       unlinkSync(join(tree, "node_modules"));
@@ -269,7 +285,7 @@ async function standard(ctx) {
   const trailers = ["Baton-Tests: " + verdict.tests, "Baton-Tested: " + tested, ...ctx.claim?.nonce ? ["Baton-Claim: " + ctx.claim.nonce] : []].join("\n");
   const paragraphs = ["baton: tests " + verdict.tests + " for " + id, ...verdict.tests === "red" ? [verdict.tail] : [], trailers];
   const marker = gitRun(["-C", ctx.checkout, "commit-tree", tested + "^{tree}", "-p", tested, ...paragraphs.flatMap((m) => ["-m", m])]).trim();
-  return { reached: station, next: verdict.tests === "green" ? "review" : "fix", tests: verdict.tests, script, branch, tested, marker, ...verdict.tests === "red" ? { tail: verdict.tail } : {} };
+  return { reached: station, next: verdict.tests === "green" ? "review" : "fix", tests: verdict.tests, script: command.npmScript ?? command.label, branch, tested, marker, ...verdict.tests === "red" ? { tail: verdict.tail } : {} };
 }
 var closeCtx2 = (ctx) => ({ ...ctx, ...ctx.default_branch == null && typeof process.env.BATON_DEFAULT_BRANCH === "string" && process.env.BATON_DEFAULT_BRANCH !== "" ? { default_branch: process.env.BATON_DEFAULT_BRANCH } : {} });
 var close = (ctx, result) => testsClose(closeCtx2(ctx), result);
