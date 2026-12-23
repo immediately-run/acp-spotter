@@ -12,6 +12,7 @@ use common::*;
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -621,6 +622,96 @@ fn a_drain_before_a_launch_ends_the_server() {
         &json!({"jsonrpc": "2.0", "id": 1, "method": "_spotter/drain", "params": {"within": 600}}),
     );
     assert_eq!(answer["error"]["code"], -32602);
+}
+
+/// Run a server that is expected not to come up: its exit code and what it said on stderr.
+fn serve_to_exit(config: &Path) -> (Option<i32>, String) {
+    let mut child = Command::new(spotter())
+        .args(["serve", "--config"])
+        .arg(config)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let status = wait_for_exit(&mut child, Duration::from_secs(10), "the server");
+    let mut said = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut said)
+        .unwrap();
+    (status.code(), said)
+}
+
+/// SPEC R-SPT-26 ([SPT-20](../../../tickets/SPT-20.md)): the configuration is refused, so the
+/// server never gets as far as a journal.
+#[test]
+fn a_runtime_dir_too_long_for_a_unix_socket_starts_no_journal() {
+    let (dir, _, config) = configure("longdir", &"r".repeat(120));
+    let (code, said) = serve_to_exit(&config);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("runtime_dir is too long"), "{said}");
+    assert!(journal_records_in(&dir).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_server_that_cannot_listen_starts_no_journal() {
+    // The port is taken.
+    let (dir, port, config) = configure("porttaken", "run");
+    let taken = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let (code, said) = serve_to_exit(&config);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains(&format!("bind 127.0.0.1:{port}")), "{said}");
+    assert!(journal_records_in(&dir).is_empty());
+    // The server holding the port may be using these sockets: they are not touched.
+    assert!(!dir.join("run/operator.sock").exists());
+    drop(taken);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Either socket's path is taken by something that is not a socket.
+    for socket in ["operator.sock", "local.sock"] {
+        let (dir, _, config) = configure("sockettaken", "run");
+        std::fs::write(dir.join("run").join(socket), "").unwrap();
+        let (code, said) = serve_to_exit(&config);
+        assert_eq!(code, Some(1), "{said}");
+        assert!(said.contains("is not a socket"), "{said}");
+        assert!(journal_records_in(&dir).is_empty(), "{socket}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A server that fails once its journal has started ends it, saying why (SPEC R-SPT-19). Here it
+/// runs out of file descriptors, so a socket's `accept` fails.
+#[test]
+fn a_server_that_fails_while_serving_ends_its_journal() {
+    let mut limited = Command::new("sh");
+    limited
+        .args(["-c", "ulimit -n 32; exec \"$@\"", "sh"])
+        .arg(spotter());
+    let mut server = Server::start_by("nofiles", limited);
+    // Idle HTTP connections take the descriptors that are left.
+    let _idle: Vec<_> = (0..64)
+        .map(|_| std::net::TcpStream::connect(("127.0.0.1", server.port)).unwrap())
+        .collect();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = server.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "the server did not fail");
+        let _ = UnixStream::connect(server.operator());
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.code(), Some(1));
+    let records = journal_records(&server);
+    let kinds: Vec<&str> = records.iter().map(|r| r["k"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["spotter.start", "note", "spotter.end"]);
+    let note = records[1]["m"]["note"].as_str().unwrap();
+    assert!(note.starts_with("the server failed: "), "{note}");
+    let (count, ended) = acp_spotter::journal::verify(&server.dir.join("journal"), None).unwrap();
+    assert_eq!((count, ended), (3, true));
 }
 
 /// The first frame on `ws` that `want` accepts, within 15 seconds.

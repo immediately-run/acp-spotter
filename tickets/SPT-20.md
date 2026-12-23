@@ -3,6 +3,7 @@ id: SPT-20
 title: SPT-20 — serve fails before it listens without ending the journal it started
 status: available
 depends_on: []
+prs: [https://github.com/immediately-run/acp-spotter/pull/29]
 description: When serve cannot bind its sockets or listener (a runtime_dir too long for a Unix socket path, a port taken) it exits after writing spotter.start, leaving a journal with no spotter.end. Bind before the journal starts, end what was started, and refuse a too-long runtime_dir at configuration.
 ---
 

@@ -89,6 +89,22 @@ struct Pending {
     exits: Option<mpsc::UnboundedReceiver<Value>>,
 }
 
+/// The launcher mode's two Unix sockets, bound and not served yet. Binding them is apart from
+/// serving them so that a server that cannot listen starts no journal (SPEC R-SPT-19).
+pub struct Sockets {
+    operator: UnixListener,
+    local: UnixListener,
+}
+
+impl Sockets {
+    pub fn bind(config: &LauncherConfig) -> Result<Self> {
+        Ok(Self {
+            operator: bind_socket(&config.operator_socket())?,
+            local: bind_socket(&config.local_socket())?,
+        })
+    }
+}
+
 impl Launcher {
     pub fn new(
         config: Arc<LauncherConfig>,
@@ -115,10 +131,9 @@ impl Launcher {
         }
     }
 
-    /// Bind both sockets and serve them until the process ends.
-    pub async fn serve(self: Arc<Self>) -> Result<()> {
-        let operator = bind_socket(&self.config.operator_socket())?;
-        let local = bind_socket(&self.config.local_socket())?;
+    /// Serve both sockets until a drain, or until one of them fails.
+    pub async fn serve(self: Arc<Self>, sockets: Sockets) -> Result<()> {
+        let Sockets { operator, local } = sockets;
         tracing::info!(
             operator = %self.config.operator_socket().display(),
             local = %self.config.local_socket().display(),

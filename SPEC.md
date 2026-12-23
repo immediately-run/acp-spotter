@@ -319,7 +319,7 @@ to run; it makes a session safe to share, as far as §12 says.
   configuration, new for every run; the server refuses a journal directory that already holds a
   segment. The chain is no signature: it lets a reader refuse a history that does not continue
   the one it holds, and check stored segments.
-- **R-SPT-19 (segments, budgets, failure).** `built` (SPT-6, SPT-9: failing closed ends the
+- **R-SPT-19 (segments, budgets, failure).** `built` (SPT-6, SPT-20, SPT-9: failing closed ends the
   session at once, every client closed and the keeper told to stop the agent; the server then stays
   until the embedding drains it, which writes nothing more) Records append to `<journal dir>/<NNNNNN>.jsonl`,
   created exclusively at mode 0640, fsynced whenever a record is an input, resolves a permission
@@ -330,7 +330,10 @@ to run; it makes a session safe to share, as far as §12 says.
   (`stderr_cap_bytes`, default 16 MiB), past which stderr is no longer recorded and one `note`
   says so. **When the cap is reached or a write fails, the server fails closed** (the owner, 2026-12-01): it stops
   forwarding in both directions, writes a `note` if it can, and drains (R-SPT-23). A session that
-  cannot be recorded does not go on unrecorded.
+  cannot be recorded does not go on unrecorded. **A failed server leaves no open journal**
+  (SPT-20): it binds the HTTP listener and both sockets before `spotter.start`, so one that cannot
+  listen writes no journal; one that fails after it writes a `note` with the reason and
+  `spotter.end` before it exits, as far as the journal can still be written.
 - **R-SPT-20 (the follower).** `built` (SPT-6: `acp-spotter follow --dir <dir> [--from <seq>]
   [--expect <hex>]`, and `acp-spotter journal-verify --dir <dir> [--h0 <hex>]` for a whole
   journal; the reader user and group are the embedding's) `acp-spotter follow --from <seq> --expect <h>` runs as a
@@ -399,7 +402,7 @@ to run; it makes a session safe to share, as far as §12 says.
 
 ## 11. Configuration, wire protocol, errors and bounds
 
-- **R-SPT-26 (the configuration).** `built` (SPT-3; fields read by later tickets are parsed now) One TOML file, named by `--config`, owned by root or
+- **R-SPT-26 (the configuration).** `built` (SPT-3, SPT-20; fields read by later tickets are parsed now) One TOML file, named by `--config`, owned by root or
   `spotter` and not writable by anyone else. It holds: `mode = "launcher"`, the mux id, the nonce,
   `issued_at`, the join public keys by `kid`, the operator uids, the agent uid, `boundary`, the
   runtime and journal directories, `view-only`, the masking list and patterns, the steerable modes
@@ -410,7 +413,9 @@ to run; it makes a session safe to share, as far as §12 says.
   (without the boundary, one user may run the server and the agent, as when a person shares their
   own session); spawn
   mode, `/acp/sessions` or the debug broadcast flag is enabled beside the launcher mode; a mask
-  literal is under 8 bytes; a directory fails R-SPT-2; or the nonce is not 32 bytes.
+  literal is under 8 bytes; a directory fails R-SPT-2; `runtime_dir` is so long that the path of its
+  `operator.sock` or `local.sock` would not fit a Unix socket address (at most 107 bytes on Linux);
+  or the nonce is not 32 bytes.
 - **R-SPT-27 (Spotter's own messages).** `partly` (SPT-3 built the launch's and the operator's
   window) On the operator and local sockets, every connection speaks newline-delimited JSON-RPC
   2.0. Spotter's own methods are `_spotter/*` (ACP reserves every name without `_`): `launch`,
