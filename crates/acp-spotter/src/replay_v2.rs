@@ -38,6 +38,11 @@ const CURRENT: &[&str] = &[
     "usage_update",
     "state_update",
 ];
+/// Those of them whose updates patch the last one field by field; the others replace it.
+const PATCHES: &[&str] = &["session_info_update", "usage_update"];
+/// The session's own lists. They are not replayed: the answer that opens the session carries
+/// them as they are now, and an older update sent after it would replace them.
+const IN_THE_ANSWER: &[&str] = &["config_option_update", "available_commands_update"];
 /// Live-only updates, never replayed.
 const LIVE_ONLY: &[&str] = &["notice", "replay_complete"];
 
@@ -126,13 +131,14 @@ impl Replay {
             }
         }
         if let Some(kind) = CURRENT.iter().find(|k| **k == kind) {
+            if session == self.wanted.root && IN_THE_ANSWER.contains(kind) {
+                return false;
+            }
             let key = (session.to_string(), *kind);
-            match self.current.get_mut(&key) {
-                // Session metadata is patched field by field; the others replace.
-                Some(merged) if *kind == "session_info_update" => patch(merged, update),
-                _ => {
-                    self.current.insert(key, update.clone());
-                }
+            if PATCHES.contains(kind) {
+                patch(self.current.entry(key).or_insert_with(|| json!({})), update);
+            } else {
+                self.current.insert(key, update.clone());
             }
             return false;
         }
@@ -310,21 +316,70 @@ mod tests {
         };
         let records = [
             info(json!("one"), json!("t1")),
-            out("root", json!({"sessionUpdate": "usage_update", "used": 1})),
+            out(
+                "root",
+                json!({"sessionUpdate": "usage_update", "used": 1, "size": 9, "cost": {"amount": 1}}),
+            ),
             out(
                 "root",
                 json!({"sessionUpdate": "notice", "message": "live only"}),
             ),
             info(json!("omitted"), json!("t2")),
-            out("root", json!({"sessionUpdate": "usage_update", "used": 2})),
+            out(
+                "root",
+                json!({"sessionUpdate": "usage_update", "used": 2, "cost": null}),
+            ),
         ];
         let want = [
             json!({"sessionUpdate": "session_info_update", "title": "one", "updatedAt": "t2"}),
-            json!({"sessionUpdate": "usage_update", "used": 2}),
+            json!({"sessionUpdate": "usage_update", "used": 2, "size": 9}),
             json!({"sessionUpdate": "state_update", "state": "idle"}),
         ];
         assert_eq!(replay(What::History, &records), want);
         assert_eq!(replay(What::Current, &records), want);
+    }
+
+    /// The session's own lists come with the answer that opens it, so none is replayed over
+    /// them; a child has no such answer, so its last ones are sent.
+    #[test]
+    fn the_sessions_own_lists_are_left_to_its_answer() {
+        let lists = |session: &str, n: u64| {
+            [
+                out(
+                    session,
+                    json!({"sessionUpdate": "config_option_update", "configOptions": [n]}),
+                ),
+                out(
+                    session,
+                    json!({"sessionUpdate": "available_commands_update", "availableCommands": [n]}),
+                ),
+            ]
+        };
+        let child = out(
+            "root",
+            json!({"sessionUpdate": "subagent_update", "sessionId": "child"}),
+        );
+        let records: Vec<Value> = [vec![child], lists("root", 1).to_vec()]
+            .into_iter()
+            .chain([lists("child", 1).to_vec(), lists("child", 2).to_vec()])
+            .flatten()
+            .collect();
+        for what in [What::History, What::Resume, What::Current] {
+            let got: Vec<Value> = replay(what, &records)
+                .into_iter()
+                .filter(|u| {
+                    u.get("configOptions").is_some() || u.get("availableCommands").is_some()
+                })
+                .collect();
+            assert_eq!(
+                got,
+                [
+                    json!({"sessionUpdate": "config_option_update", "configOptions": [2]}),
+                    json!({"sessionUpdate": "available_commands_update", "availableCommands": [2]}),
+                ],
+                "{what:?}"
+            );
+        }
     }
 
     /// A terminal output the journal cut is still base64, its ends intact.

@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::net::{UnixListener, UnixStream};
@@ -964,11 +965,15 @@ struct V2Turn {
     inserted: bool,
     /// Work has been reported since the last `idle`.
     working: bool,
+    /// The last `idle`'s stop reason, until work is reported again: a repeated `idle` may carry
+    /// it, and ends nothing.
+    stopped: Option<String>,
     /// User messages seen while the answer is awaited, and how the work of those that ended did.
     seen: Vec<String>,
     ended: std::collections::HashMap<String, String>,
-    /// The text printed of each message, which a later whole update may repeat or extend.
-    printed: std::collections::HashMap<String, String>,
+    /// How much text was printed of each message, and its hash: a later whole update may repeat
+    /// or extend it.
+    printed: std::collections::HashMap<String, (usize, Sha256)>,
 }
 
 impl V2Turn {
@@ -978,6 +983,7 @@ impl V2Turn {
             session,
             inserted: false,
             working: false,
+            stopped: None,
             seen: Vec::new(),
             ended: Default::default(),
             printed: Default::default(),
@@ -995,7 +1001,6 @@ impl V2Turn {
     fn text_of(&mut self, frame: &Value) -> Option<String> {
         let update = self.update(frame)?;
         let message = update["messageId"].as_str()?;
-        let printed = self.printed.entry(message.to_string());
         let text = match update["sessionUpdate"].as_str()? {
             "agent_message_chunk" => update["content"]["text"].as_str()?.to_string(),
             "agent_message" => {
@@ -1004,16 +1009,22 @@ impl V2Turn {
                     .iter()
                     .filter_map(|block| block["text"].as_str())
                     .collect();
-                whole
-                    .strip_prefix(printed.or_default().as_str())?
-                    .to_string()
+                match self.printed.get(message) {
+                    None => whole,
+                    Some((len, hash)) => {
+                        let (before, added) = whole.split_at_checked(*len)?;
+                        if Sha256::digest(before) != hash.clone().finalize() {
+                            return None;
+                        }
+                        added.to_string()
+                    }
+                }
             }
             _ => return None,
         };
-        self.printed
-            .entry(message.to_string())
-            .or_default()
-            .push_str(&text);
+        let (len, hash) = self.printed.entry(message.to_string()).or_default();
+        *len += text.len();
+        hash.update(&text);
         Some(text)
     }
 
@@ -1021,6 +1032,11 @@ impl V2Turn {
     fn end_of(&mut self, frame: &Value) -> Result<Option<String>, String> {
         if frame["id"] == self.id && frame.get("method").is_none() {
             if let Some(err) = frame.get("error") {
+                // Cancelled before it was inserted, which the session outlives, as v1's
+                // `cancelled` answer does.
+                if err["code"] == crate::acp_v2::ERR_CANCELLED {
+                    return Ok(Some("cancelled".into()));
+                }
                 return Err(err.to_string());
             }
             let message = frame["result"]["messageId"]
@@ -1042,9 +1058,12 @@ impl V2Turn {
             }
             Some("state_update") if update["state"] == "idle" => {
                 let stop = update["stopReason"].as_str();
-                // An idle that neither follows work nor says why it stopped is a snapshot.
-                if std::mem::take(&mut self.working) || stop.is_some() {
+                // An idle that neither follows work nor says why it stopped, or that says what
+                // the one before it said, is a snapshot.
+                let news = stop.is_some() && stop != self.stopped.as_deref();
+                if std::mem::take(&mut self.working) || news {
                     // Without a reason nobody can say it went well: exit status 1 (R-SPT-6).
+                    self.stopped = stop.map(str::to_string);
                     let stop = stop.unwrap_or("unknown").to_string();
                     if self.inserted {
                         return Ok(Some(stop));
@@ -1054,7 +1073,10 @@ impl V2Turn {
                     }
                 }
             }
-            Some("state_update") => self.working = true,
+            Some("state_update") => {
+                self.working = true;
+                self.stopped = None;
+            }
             _ => {}
         }
         Ok(None)
@@ -1230,6 +1252,16 @@ mod tests {
         // Work that ended before the prompt was inserted was not this prompt's.
         let held = [&run, &refused, &answer, &message, &run, &done];
         assert_eq!(end(&held.map(Clone::clone)), ended);
+        // Nor does an idle that repeats the last one's reason end it.
+        let repeated = [&run, &refused, &answer, &refused];
+        assert_eq!(end(&repeated.map(Clone::clone)), None);
+        let repeated = [&run, &refused, &answer, &refused, &run, &refused];
+        assert_eq!(end(&repeated.map(Clone::clone)).as_deref(), Some("refusal"));
+        // A prompt cancelled before it was inserted ends as v1's does; another error fails.
+        let failed =
+            |code: i64| json!({"jsonrpc": "2.0", "id": 3, "error": {"code": code, "message": "x"}});
+        assert_eq!(end(&[failed(-32800)]).as_deref(), Some("cancelled"));
+        assert!(V2Turn::new(3, "s".into()).end_of(&failed(-32603)).is_err());
         // An idle snapshot before the work starts, or a child's end, ends nothing.
         let snapshot = state("idle", None);
         let child = update(
@@ -1262,5 +1294,12 @@ mod tests {
         assert_eq!(turn.text_of(&chunk("Hel")).as_deref(), Some("Hel"));
         assert_eq!(turn.text_of(&whole("Hello")).as_deref(), Some("lo"));
         assert_eq!(turn.text_of(&whole("Goodbye")), None);
+        assert_eq!(turn.text_of(&whole("Hell")), None);
+        assert_eq!(
+            turn.text_of(&whole("Hellö")),
+            None,
+            "cut inside a character"
+        );
+        assert_eq!(turn.text_of(&whole("Hello you")).as_deref(), Some(" you"));
     }
 }

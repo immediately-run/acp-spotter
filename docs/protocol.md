@@ -199,8 +199,9 @@ permission request. Pending permission requests then follow, to a client that ma
 | `session/resume`, or `session/attach` with no history | none: the answer alone, then live |
 
 A connection is replayed once; a later session request replays nothing. `?replay=skip` leaves the
-replay out. A stock ACP client (`initialize`, then `session/new`) therefore sees the history
-after it knows its session, never before.
+history out: a v1 client gets no replay, a v2 client the current state alone. A stock ACP client
+(`initialize`, then `session/new`) therefore sees the history after it knows its session, never
+before.
 
 ## ACP v2
 
@@ -211,11 +212,11 @@ in which every client must speak v2: nothing is translated.
 
 | A client sends | It gets |
 |---|---|
-| anything, before the launch has opened the session | requests wait, at most 8 per client and 32 in all (`-32001` past that); others are dropped |
+| anything, before the launch has opened the session | requests wait, at most 8 per client and 32 in all (`-32001` past that), and `$/cancel_request` withdraws one (`-32800`); others are dropped |
 | `initialize` for version 2 or later | the agent's own `initialize` answer; it may be repeated until another request is made (`-32600` after) |
 | `initialize` for version 1 | `-32022`, `data` `{"requested": 1, "supported": [2]}` |
 | another request before a successful `initialize` | `-32600` |
-| `session/new` | the session, with its current `configOptions` and `availableCommands`; then the history |
+| `session/new` | the session, with its current `configOptions` and `availableCommands`; then the history and the current values of everything else |
 | `session/resume` with `replayFrom` `{"type": "start"}` | the history, `replay_complete` for the session and each child, each session's current values, then the answer |
 | `session/resume` without `replayFrom` | each session's current values and the background work they name, then the answer |
 | `session/load`, `session/set_mode` | `-32601`: v2 has neither |
@@ -238,7 +239,8 @@ journal records it as `prompt.inserted`, with the author as `by`.
 A `session/cancel` is passed to the agent, for the session or for a child that offers
 `capabilities.cancel`. The agent then withdraws the permission requests that work was waiting for
 with `$/cancel_request`; the server answers each `cancelled` and tells every client with
-`_spotter/request_resolved`. A `drain` ends the session once no prompt is unanswered and the
+`_spotter/request_resolved`. A request the agent does not withdraw stays pending. A `drain` ends
+the session once no prompt is unanswered, no inserted prompt has yet to start its work and the
 session is `idle`, or at its bound.
 
 ## Plain programs

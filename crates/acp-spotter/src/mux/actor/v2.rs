@@ -3,7 +3,7 @@
 //! speaks v2 only when the configuration allows it and its agent chose it; every client must
 //! then choose it too, since the server translates nothing between versions.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use serde_json::{Value, json};
 
@@ -12,8 +12,8 @@ use super::{
     SESSION_BUSY_ERROR_CODE, build_cancel_request, cancelled_outcome, reserialize,
 };
 use crate::acp_v2::{
-    ERR_INVALID_REQUEST, ERR_UNKNOWN_SESSION, ERR_UNSUPPORTED_VERSION, VERSION, author_patch,
-    may_cancel,
+    ERR_CANCELLED, ERR_INVALID_REQUEST, ERR_UNKNOWN_SESSION, ERR_UNSUPPORTED_VERSION, VERSION,
+    author_patch, may_cancel,
 };
 use crate::extension::MuxExtension;
 use crate::journal::{By, kind};
@@ -24,6 +24,8 @@ use crate::wire::{ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND};
 /// Child sessions one session may announce, and the most a child's id may be (SPEC R-SPT-29).
 const CHILDREN_MAX: usize = 4096;
 const CHILD_ID_MAX: usize = 256;
+/// The most a user message's id may be and still be matched to its prompt's answer.
+const MESSAGE_ID_MAX: usize = 256;
 
 /// A session that negotiated v2.
 #[derive(Debug, Default)]
@@ -31,8 +33,42 @@ pub(super) struct V2 {
     /// Whether foreground work is under way: any state but `idle`, one the server does not know
     /// included. A new session is idle until it says otherwise.
     working: bool,
+    /// A prompt was inserted, and the session has not reported a state since: its work is about
+    /// to start.
+    starting: bool,
+    /// The last user messages the agent reported, and whether it has reported a state after
+    /// each. A prompt's answer may come later than all of its work.
+    messages: VecDeque<(String, bool)>,
     /// The child sessions announced, and whether a client may cancel each now.
     children: HashMap<String, bool>,
+}
+
+impl V2 {
+    fn message_reported(&mut self, id: &str) {
+        if id.len() <= MESSAGE_ID_MAX && !self.messages.iter().any(|(m, _)| m == id) {
+            // No more prompts than this await an answer that a message could be matched to.
+            if self.messages.len() >= QUEUE_PER_SESSION {
+                self.messages.pop_front();
+            }
+            self.messages.push_back((id.to_string(), false));
+        }
+    }
+
+    fn state_reported(&mut self, state: &Value) {
+        self.working = state != "idle";
+        self.starting = false;
+        self.messages
+            .iter_mut()
+            .for_each(|(_, followed)| *followed = true);
+    }
+
+    fn prompt_inserted(&mut self, message: &str) {
+        let started = self
+            .messages
+            .iter()
+            .any(|(m, followed)| m == message && *followed);
+        self.starting |= !started;
+    }
 }
 
 /// A client's request whose answer the server reads, under v2.
@@ -61,8 +97,15 @@ impl MuxCore {
         if !self.acp_v2 || self.session_new_cache.is_some() {
             return false;
         }
-        let Incoming::Request(req) = frame else {
-            return true;
+        let req = match frame {
+            Incoming::Request(req) => req,
+            Incoming::Notification(n) => {
+                if n.method == "$/cancel_request" {
+                    self.withdraw_held(peer_id, n.params.as_ref());
+                }
+                return true;
+            }
+            Incoming::Response(_) => return true,
         };
         let mine = self.held.iter().filter(|(peer, _)| peer == peer_id).count();
         if mine >= QUEUE_PER_AUTHOR || self.held.len() >= QUEUE_PER_SESSION {
@@ -78,6 +121,18 @@ impl MuxCore {
         true
     }
 
+    /// A client no longer wants a request that is held.
+    fn withdraw_held(&mut self, peer_id: &str, params: Option<&Value>) {
+        let named = params.and_then(|p| p.get("requestId"));
+        let at = self.held.iter().position(|(peer, req)| {
+            peer == peer_id && serde_json::to_value(&req.id).ok().as_ref() == named
+        });
+        if let Some(at) = at {
+            let (_, req) = self.held.remove(at);
+            self.send_error_response(peer_id, req.id, ERR_CANCELLED, "request cancelled");
+        }
+    }
+
     /// The session is open: take the requests held for it.
     pub(super) fn take_held(&mut self, ext: &mut dyn MuxExtension) {
         for (peer_id, req) in std::mem::take(&mut self.held) {
@@ -89,11 +144,11 @@ impl MuxCore {
     }
 
     /// Whether the session has work a drain waits for: a prompt in flight, or under v2 any
-    /// foreground work or unanswered prompt.
+    /// foreground work, prompt whose work is about to start, or unanswered prompt.
     pub(super) fn working(&self) -> bool {
         match &self.v2 {
             None => self.prompt_in_flight.is_some(),
-            Some(v2) => v2.working || self.unanswered_prompts(None) > 0,
+            Some(v2) => v2.working || v2.starting || self.unanswered_prompts(None) > 0,
         }
     }
 
@@ -342,6 +397,9 @@ impl MuxCore {
                 else {
                     return;
                 };
+                if let Some(v2) = self.v2.as_mut() {
+                    v2.prompt_inserted(message);
+                }
                 self.journal(
                     kind::PROMPT_INSERTED,
                     Some(&session),
@@ -429,8 +487,8 @@ impl MuxCore {
         false
     }
 
-    /// The updates the server itself reads: a child's announcement, the session's state, and the
-    /// lists a later client is answered with. The rest it passes on unread.
+    /// The updates the server itself reads: a child's announcement, the session's state and the
+    /// user's messages, and the lists a later client is answered with. The rest it passes on unread.
     fn read_update(&mut self, session: &str, update: &Value) -> Result<(), &'static str> {
         let is_root = self.is_root(session);
         match update["sessionUpdate"].as_str() {
@@ -455,7 +513,12 @@ impl MuxCore {
             }
             Some("state_update") if is_root => {
                 if let Some(v2) = self.v2.as_mut() {
-                    v2.working = update["state"] != "idle";
+                    v2.state_reported(&update["state"]);
+                }
+            }
+            Some("user_message" | "user_message_chunk") if is_root => {
+                if let (Some(v2), Some(id)) = (self.v2.as_mut(), update["messageId"].as_str()) {
+                    v2.message_reported(id);
                 }
             }
             Some("config_option_update") if is_root => {
@@ -491,15 +554,7 @@ mod tests {
         core.acp_v2 = true;
         let (launch, _launch_rx) = test_subscriber(LAUNCH_PEER_ID);
         core.attach(&mut *ext, launch).unwrap();
-        let (ann, mut ann_rx) = test_subscriber("ann#0");
-        let ann = ann.with_authority(Arc::new(Authority {
-            class: AuthorClass::Person,
-            sub: "ann".into(),
-            mode: Mode::Steer,
-            steer_modes: Default::default(),
-            steer_config_options: Default::default(),
-        }));
-        core.attach(&mut *ext, ann).unwrap();
+        let mut ann_rx = person(&mut core, "ann#0");
         let mut from = |core: &mut MuxCore, peer: &str, m: Value| {
             core.handle_inbound(&mut *ext, peer, m.to_string().into_bytes());
         };
@@ -530,6 +585,139 @@ mod tests {
         );
         let answered = recv_json(&mut ann_rx);
         assert_eq!(answered["result"]["protocolVersion"], 2);
+    }
+
+    fn person(core: &mut MuxCore, peer: &str) -> crate::subscriber::OutboundRx {
+        let (sub, rx) = test_subscriber(peer);
+        let sub = sub.with_authority(Arc::new(Authority {
+            class: AuthorClass::Person,
+            sub: peer.into(),
+            mode: Mode::Steer,
+            steer_modes: Default::default(),
+            steer_config_options: Default::default(),
+        }));
+        core.attach(&mut *test_core().1, sub).unwrap();
+        rx
+    }
+
+    fn v2_core() -> MuxCore {
+        let (mut core, _) = test_core();
+        core.v2 = Some(V2::default());
+        core.canonical_session_id = Some("root".into());
+        core
+    }
+
+    fn request(id: usize, method: &str) -> Value {
+        json!({"jsonrpc": "2.0", "id": id, "method": method,
+            "params": {"sessionId": "root", "prompt": []}})
+    }
+
+    /// A request held until the session opens may be withdrawn, and is not sent on once its
+    /// client has left or the session drains.
+    #[test]
+    fn a_held_request_is_withdrawn_with_its_client_or_by_it() {
+        let (mut core, mut ext) = test_core();
+        core.acp_v2 = true;
+        let mut ann = person(&mut core, "ann#0");
+        let mut bob = person(&mut core, "bob#0");
+        let cancel = |id: usize| json!({"jsonrpc": "2.0", "method": "$/cancel_request", "params": {"requestId": id}});
+        for (peer, message) in [
+            ("ann#0", request(1, "initialize")),
+            ("ann#0", request(2, "session/new")),
+            ("bob#0", request(1, "session/prompt")),
+            ("bob#0", cancel(2)),
+            ("ann#0", cancel(1)),
+        ] {
+            let frame = Incoming::from_value(message).unwrap();
+            assert!(core.hold_until_open(peer, &frame));
+        }
+        let refused = recv_json(&mut ann);
+        assert_eq!(
+            (&refused["id"], &refused["error"]["code"]),
+            (&json!(1), &json!(ERR_CANCELLED))
+        );
+        let held: Vec<(&str, Value)> = core
+            .held
+            .iter()
+            .map(|(peer, req)| (peer.as_str(), json!(req.id)))
+            .collect();
+        assert_eq!(held, [("ann#0", json!(2)), ("bob#0", json!(1))]);
+
+        core.detach(&mut *ext, "bob#0");
+        core.v2 = Some(V2::default());
+        core.session_new_cache = Some(json!({"sessionId": "root"}));
+        core.canonical_session_id = Some("root".into());
+        let held = core.held.clone();
+        core.take_held(&mut *ext);
+        assert!(bob.try_recv().is_err(), "it left");
+        // Its `initialize` withdrawn, its `session/new` came first.
+        assert_eq!(recv_json(&mut ann)["error"]["code"], ERR_INVALID_REQUEST);
+        assert!(core.agent_outbox.is_empty());
+
+        core.held = held;
+        core.begin_drain();
+        assert_eq!(recv_json(&mut ann)["id"], 2, "answered at the drain");
+        assert!(core.held.is_empty());
+    }
+
+    /// What a drain waits for (SPEC R-SPT-23): a prompt from its arrival until its work's end,
+    /// in whichever order ACP v2 lets its answer, its message and the states come.
+    #[test]
+    fn a_prompt_is_work_from_its_arrival_to_its_works_end() {
+        let state = |state: &str| json!({"sessionUpdate": "state_update", "state": state});
+        let message = json!({"sessionUpdate": "user_message", "messageId": "m"});
+        let (running, idle) = (state("running"), state("idle"));
+        let answer = &Value::Null;
+        for order in [
+            [answer, &message, &running, &idle],
+            [&message, answer, &running, &idle],
+            [&message, &running, answer, &idle],
+            [&message, &running, &idle, answer],
+        ] {
+            let (mut core, mut ext) = (v2_core(), test_core().1);
+            let _rx = person(&mut core, "ann#0");
+            assert!(!core.working());
+            let Incoming::Request(req) =
+                Incoming::from_value(request(1, "session/prompt")).unwrap()
+            else {
+                unreachable!()
+            };
+            core.forward_request(&mut *ext, "ann#0", req);
+            for step in order {
+                assert!(core.working(), "before {step} of {order:?}");
+                if step.is_null() {
+                    let id = *core.pending.keys().next().unwrap();
+                    let line = json!({"jsonrpc": "2.0", "id": id, "result": {"messageId": "m"}});
+                    core.handle_agent_line(&mut *ext, line.to_string().into_bytes());
+                } else {
+                    core.read_update("root", step).unwrap();
+                }
+            }
+            assert!(!core.working(), "after {order:?}");
+        }
+    }
+
+    /// Many clients together have no more prompts waiting than the session may (SPEC R-SPT-29).
+    #[test]
+    fn the_sessions_waiting_prompts_are_bounded() {
+        let mut core = v2_core();
+        let mut ext = test_core().1;
+        let peers = QUEUE_PER_SESSION / QUEUE_PER_AUTHOR + 1;
+        for n in 0..peers {
+            let peer = format!("p{n}#0");
+            let _rx = person(&mut core, &peer);
+            core.subscribers.get_mut(&peer).unwrap().negotiated = Negotiated::Open;
+            for id in 0..QUEUE_PER_AUTHOR {
+                let frame = Incoming::from_value(request(id, "session/prompt")).unwrap();
+                if core.gate_v2(&peer, &frame) {
+                    let Incoming::Request(req) = frame else {
+                        unreachable!()
+                    };
+                    core.forward_request(&mut *ext, &peer, req);
+                }
+            }
+        }
+        assert_eq!(core.agent_outbox.len(), QUEUE_PER_SESSION);
     }
 
     /// The agent holds prompts under v2, but not any number of them (SPEC R-SPT-29), nor of

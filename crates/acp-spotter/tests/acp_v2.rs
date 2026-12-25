@@ -19,11 +19,23 @@ fn mock_v2() -> &'static str {
 
 /// A server with v2 allowed, its agent launched with `prompt`, and the launch's output.
 fn launched(name: &str, prompt: &str) -> (Server, std::process::Output) {
+    launched_with(name, prompt, None, &[])
+}
+
+/// The same, the agent started with `arg` and the launch with `env`.
+fn launched_with(
+    name: &str,
+    prompt: &str,
+    arg: Option<&str>,
+    env: &[(&str, &str)],
+) -> (Server, std::process::Output) {
     let keys = "acp_v2 = true\nsteer_config_options = [\"mode\"]";
     let server = Server::start_with(name, keys);
     server.open_launch_window();
-    let out = run(server.launch_agent(prompt, &[mock_v2()], Path::new("/")));
-    (server, out)
+    let argv: Vec<&str> = std::iter::once(mock_v2()).chain(arg).collect();
+    let mut launch = server.launch_agent(prompt, &argv, Path::new("/"));
+    launch.envs(env.iter().copied());
+    (server, run(launch))
 }
 
 async fn joined(server: &Server, sub: &str) -> Ws {
@@ -104,6 +116,16 @@ fn a_launch_waits_for_the_work_and_not_for_the_prompts_answer() {
         assert_eq!(String::from_utf8_lossy(&out.stdout), stdout, "{word}");
         assert_eq!(out.status.code(), Some(status), "{word}: {out:?}");
     }
+}
+
+/// SPEC R-SPT-25: a version the server does not speak ends the launch.
+#[test]
+fn an_agent_that_chooses_a_later_version_is_refused() {
+    let (_server, out) = launched_with("v2-three", "quick", Some("three"), &[]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("ACP version 3"), "{said}");
 }
 
 /// A child's messages are not the launch's output.
@@ -288,11 +310,7 @@ async fn a_cancel_is_settled_by_the_agent() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    send(
-        &mut ann,
-        json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": "root"}}),
-    )
-    .await;
+    send(&mut ann, cancel_of("root")).await;
     assert_eq!(answer_to(&mut bob, 2).await["error"]["code"], -32800);
     let seen = frames_until_quiet(&mut ann, QUIET).await;
     let resolved = seen
@@ -311,6 +329,180 @@ async fn a_cancel_is_settled_by_the_agent() {
     .await;
     frames_until_quiet(&mut bob, QUIET).await;
     assert_eq!(agent_complaints(&server), Vec::<Value>::new());
+}
+
+fn cancel_of(session: &str) -> Value {
+    json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session}})
+}
+
+fn is_permission(v: &Value) -> bool {
+    v["method"] == "session/request_permission"
+}
+
+/// Under v2 the agent says which requests its cancelled work was waiting for: one it leaves
+/// pending is not settled by the server. A client that resumes is offered it, and answers it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_permission_the_agent_does_not_withdraw_outlives_a_cancel() {
+    let (server, _) = launched("v2-detached", "quick");
+    let mut ann = person(&server, "ann").await;
+    send(&mut ann, prompt(1, "detached")).await;
+    let asked = frame_where(&mut ann, "the permission request", is_permission).await;
+    send(&mut ann, cancel_of("root")).await;
+    let seen = frames_until_quiet(&mut ann, QUIET).await;
+    assert!(
+        !seen
+            .iter()
+            .any(|v| v["method"] == "_spotter/request_resolved"),
+        "{seen:#?}"
+    );
+
+    let mut vera = joined(&server, "vera").await;
+    initialize(&mut vera, 1, 2).await;
+    let resume = request(2, "session/resume", json!({"sessionId": "root"}));
+    send(&mut vera, resume.clone()).await;
+    let (_, answer) = frames_to_answer(&mut vera, 2).await;
+    assert!(answer.get("result").is_some(), "{answer}");
+    let offered = frame_where(&mut vera, "the pending permission", is_permission).await;
+    assert_eq!(offered["id"], asked["id"]);
+    let selected = json!({"outcome": {"outcome": "selected", "optionId": "yes"}});
+    let answer = json!({"jsonrpc": "2.0", "id": asked["id"], "result": selected});
+    send(&mut vera, answer).await;
+    let resolved = frame_where(&mut ann, "its end", |v| {
+        v["method"] == "_spotter/request_resolved"
+    })
+    .await;
+    assert_eq!(resolved["params"]["by"]["sub"], "vera", "{resolved}");
+    let answers: Vec<Value> = journal_records(&server)
+        .into_iter()
+        .filter(|r| r["k"] == "acp.in" && r["m"]["id"] == 800)
+        .map(|r| r["m"]["result"].clone())
+        .collect();
+    assert_eq!(answers, [selected]);
+    assert_eq!(agent_complaints(&server), Vec::<Value>::new());
+}
+
+/// A child that offers no cancel is sent none, and no one is told of one. An item's own cancel
+/// is told to everyone, live and in the replay.
+#[tokio::test(flavor = "multi_thread")]
+async fn cancels_reach_a_child_only_as_it_offers_them() {
+    let (server, _) = launched("v2-locked", "quick");
+    let mut ann = person(&server, "ann").await;
+    let mut bob = person(&server, "bob").await;
+    send(&mut ann, prompt(1, "delegate locked")).await;
+    frame_where(&mut ann, "the child's request", is_permission).await;
+    send(&mut ann, cancel_of("child")).await;
+    let item = json!({"sessionId": "child", "toolCallId": "call-1"});
+    call(&mut ann, 2, "tool_call/cancel", item.clone()).await;
+    let item = json!({"sessionId": "root", "terminalId": "term-1"});
+    call(&mut ann, 3, "terminal/cancel", item).await;
+
+    let live = frames_until_quiet(&mut bob, QUIET).await;
+    let mut vera = joined(&server, "vera").await;
+    initialize(&mut vera, 1, 2).await;
+    send(&mut vera, request(2, "session/new", json!({"cwd": "/"}))).await;
+    let replayed = frames_until_quiet(&mut vera, QUIET).await;
+    for frames in [&live, &replayed] {
+        let told: Vec<(&str, &str)> = frames
+            .iter()
+            .filter(|v| v["method"] == "_spotter/input")
+            .map(|v| &v["params"])
+            .map(|p| {
+                assert_eq!(p["author"]["sub"], "ann", "{p}");
+                let session = p["params"]["sessionId"].as_str().unwrap();
+                (p["method"].as_str().unwrap(), session)
+            })
+            .collect();
+        assert_eq!(
+            told,
+            [("tool_call/cancel", "child"), ("terminal/cancel", "root")]
+        );
+    }
+    let sent = journal_records(&server);
+    assert!(
+        !sent
+            .iter()
+            .any(|r| r["k"] == "acp.in" && r["m"]["method"] == "session/cancel"),
+        "the child's cancel did not reach the agent"
+    );
+}
+
+/// What a `session/new` answered from the cache says of the two lists, and which list updates
+/// are sent with it.
+async fn lists_of_a_newcomer(server: &Server, sub: &str) -> (Value, Vec<Value>) {
+    let mut ws = joined(server, sub).await;
+    initialize(&mut ws, 1, 2).await;
+    send(&mut ws, request(2, "session/new", json!({"cwd": "/"}))).await;
+    let (mut frames, answer) = frames_to_answer(&mut ws, 2).await;
+    frames.extend(frames_until_quiet(&mut ws, QUIET).await);
+    assert!(frames.iter().any(|v| kind_of(v) == "state_update"));
+    frames.retain(|v| {
+        matches!(
+            kind_of(v),
+            "config_option_update" | "available_commands_update"
+        )
+    });
+    (answer["result"].clone(), frames)
+}
+
+/// A client that joins with `session/new` gets the session's two lists as they are now, in the
+/// answer, and no older update after it, which would replace them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_newcomers_lists_are_the_current_ones() {
+    let (server, _) = launched_with("v2-lists", "quick", Some("early"), &[]);
+    // The agent's commands came before its answer, which has the later ones.
+    let (answer, updates) = lists_of_a_newcomer(&server, "ann").await;
+    assert_eq!(answer["availableCommands"][0]["name"], "second");
+    assert_eq!(answer["configOptions"][0]["currentValue"], "ask");
+    assert_eq!(updates, Vec::<Value>::new());
+}
+
+/// The same after the agent has changed both, and after a client then changed the option: only
+/// the answer to that client says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_newcomers_lists_follow_every_change() {
+    let (server, _) = launched("v2-changes", "quick");
+    let mut ann = person(&server, "ann").await;
+    send(&mut ann, prompt(1, "lists")).await;
+    frame_where(&mut ann, "the end", |v| {
+        v["params"]["update"]["stopReason"] == "end_turn"
+    })
+    .await;
+    let (answer, updates) = lists_of_a_newcomer(&server, "bob").await;
+    assert_eq!(answer["configOptions"][0]["currentValue"], "code");
+    assert_eq!(answer["availableCommands"][0]["name"], "second");
+    assert_eq!(updates, Vec::<Value>::new());
+
+    let set = json!({"sessionId": "root", "configId": "mode", "type": "id", "value": "ask"});
+    call(&mut ann, 2, "session/set_config_option", set.clone()).await;
+    let asked = journal_records(&server)
+        .into_iter()
+        .find(|r| r["k"] == "acp.in" && r["m"]["method"] == "session/set_config_option")
+        .unwrap();
+    assert_eq!(asked["m"]["params"], set, "the agent gets the value's type");
+    let (answer, updates) = lists_of_a_newcomer(&server, "vera").await;
+    assert_eq!(answer["configOptions"][0]["currentValue"], "ask");
+    assert_eq!(updates, Vec::<Value>::new());
+}
+
+/// `?replay=skip` leaves the history out. ACP v2 owes every client the current state.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_skips_the_replay_gets_the_current_state() {
+    let (server, _) = launched("v2-skip", "delegate");
+    // The masker may hold the child's last text a moment longer; it would arrive live.
+    tokio::time::sleep(QUIET).await;
+    let token = join_frame(&join("ann", "steer", 600));
+    let mut ann = connect_with(server.port, "mux=leg-1&replay=skip", Some(token))
+        .await
+        .unwrap();
+    initialize(&mut ann, 1, 2).await;
+    send(&mut ann, request(2, "session/new", json!({"cwd": "/"}))).await;
+    let kinds: Vec<String> = frames_until_quiet(&mut ann, QUIET)
+        .await
+        .iter()
+        .map(|v| kind_of(v).to_string())
+        .filter(|k| !k.is_empty())
+        .collect();
+    assert_eq!(kinds, ["subagent_update", "state_update", "state_update"]);
 }
 
 /// Child sessions pass through under their own ids, are journalled under them, and take only
@@ -373,11 +565,7 @@ async fn a_child_session_passes_through_under_its_own_id() {
     })
     .await;
     // It offers a cancel, so one is passed on.
-    send(
-        &mut ann,
-        json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": "child"}}),
-    )
-    .await;
+    send(&mut ann, cancel_of("child")).await;
     frame_where(&mut ann, "the child's cancel", |v| {
         is_update(v, "child", "state_update") && v["params"]["update"]["stopReason"] == "cancelled"
     })
@@ -601,6 +789,71 @@ async fn a_secret_in_a_terminals_base64_is_masked() {
     );
 }
 
+/// The launch's own secrets are found in a terminal's bytes too, those beyond ASCII included.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_launch_secret_beyond_ascii_is_masked_in_a_terminal() {
+    let env = [("THE_API_TOKEN", "pässwörd-0001")];
+    let (server, _) = launched_with("v2-bytes", "quick", None, &env);
+    let mut ann = person(&server, "ann").await;
+    send(&mut ann, prompt(1, "terminal it is pässwörd-0001 today")).await;
+    let live = frames_until_quiet(&mut ann, Duration::from_millis(800)).await;
+    assert_eq!(terminal_output(live.iter()), "it is *** today");
+}
+
+async fn drained(server: &Server) {
+    let operator = server.operator();
+    let answer = tokio::task::spawn_blocking(move || {
+        line_exchange(
+            &operator,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "_spotter/drain", "params": {"within": 8}}),
+        )
+    })
+    .await
+    .unwrap();
+    assert!(answer["result"]["seq"].is_u64(), "{answer}");
+}
+
+/// Text the masker still holds when the session ends is journalled and sent before the end,
+/// whether a drain ends it or the agent does.
+#[tokio::test(flavor = "multi_thread")]
+async fn held_text_leaves_before_the_session_ends() {
+    for word in ["print", "quit"] {
+        let (server, _) = launched(&format!("v2-held-{word}"), "quick");
+        let mut ann = person(&server, "ann").await;
+        send(&mut ann, prompt(1, word)).await;
+        if word == "print" {
+            frame_where(&mut ann, "the work", |v| {
+                v["params"]["update"]["state"] == "running"
+            })
+            .await;
+            drained(&server).await;
+        }
+        let mut seen = Vec::new();
+        while terminal_output(seen.iter()) != "last words" {
+            seen.push(frame_where(&mut ann, "the last words", |_| true).await);
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let records = loop {
+            let records = journal_records(&server);
+            if records.last().is_some_and(|r| r["k"] == "spotter.end") {
+                break records;
+            }
+            assert!(std::time::Instant::now() < deadline, "{word}: no end");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(
+            terminal_output(
+                records
+                    .iter()
+                    .filter(|r| r["k"] == "acp.out")
+                    .map(|r| &r["m"])
+            ),
+            "last words",
+            "{word}"
+        );
+    }
+}
+
 /// SPEC R-SPT-23 under v2: a drain cancels the work, waits for it to end, and ends the journal.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_drain_waits_for_the_work_to_be_cancelled() {
@@ -613,16 +866,7 @@ async fn a_drain_waits_for_the_work_to_be_cancelled() {
     })
     .await;
     let started = std::time::Instant::now();
-    let operator = server.operator();
-    let answer = tokio::task::spawn_blocking(move || {
-        line_exchange(
-            &operator,
-            &json!({"jsonrpc": "2.0", "id": 1, "method": "_spotter/drain", "params": {"within": 8}}),
-        )
-    })
-    .await
-    .unwrap();
-    assert!(answer["result"]["seq"].is_u64(), "{answer}");
+    drained(&server).await;
     assert!(
         started.elapsed() < Duration::from_secs(4),
         "it did not wait out its bound"

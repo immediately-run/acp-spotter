@@ -106,10 +106,11 @@ child sessions, is behind the configuration's `acp_v2`, off by default (R-SPT-25
   1 for an error. `acp-spotter prompt` is **withdrawn from 0.1**: with one session and the first
   prompt carried by the launch, nothing in 0.1 needs it.
 - **R-SPT-30 (the server's own `initialize`).** `partly` (SPT-3: the server's own `initialize` and `session/new`, and the launch failing on either; answering clients' `initialize` with filtered capabilities waits for SPT-13) The server initializes the agent itself,
-  once, with `protocolVersion: 1` and `clientCapabilities` advertising nothing it does not route:
-  `fs` false, `terminal` false, no `elicitation`, no `subagents`. So the agent sends no update or
-  request those capabilities gate. If the agent requires authentication (`session/new` answered
-  `-32000`), the launch fails with a `note`: the embedding authenticates the agent before launch.
+  once, with `protocolVersion: 1` (2 where the configuration allows ACP v2, R-SPT-25) and
+  `clientCapabilities` advertising nothing it does not route: `fs` false, `terminal` false, no
+  `elicitation`, no `subagents`. So the agent sends no update or request those capabilities gate. If
+  the agent requires authentication (`session/new` answered `-32000`), the launch fails with a
+  `note`: the embedding authenticates the agent before launch.
   Toward clients, the server answers `initialize` itself with the agent's `agentCapabilities`,
   `loadSession` set true (the server answers `session/load` itself, §5) and every capability it
   does not route removed.
@@ -271,9 +272,17 @@ child sessions, is behind the configuration's `acp_v2`, off by default (R-SPT-25
     over 64 KiB are skipped, not refused: only the configuration can be refused.
   - **Streams under ACP v2** (`built`, SPT-11): each message, thought, tool call and terminal is
     its own stream, by its id, since v2 lets their chunks interleave. A stream's first chunk leaves
-    at once, with no text if its text is held, so an entity keeps its place. An entity's own
-    whole update releases that entity's held text; any other message releases its session's.
-    A terminal's output is base64 of bytes: it is decoded, masked as bytes, and encoded again.
+    at once, with no text if its text is held, so an entity keeps its place. Held text is
+    released before a chunk of the same entity that is not plain text, after 250 ms, at the end of
+    the session, and, for a message or a thought, before its session's `idle` state (a tool call
+    or terminal may go on in the background). An update that replaces the entity's content drops
+    it. Nothing else releases it, since v2 lets anything come in the middle of a stream: not an
+    answer, a request, another entity's update, or an update that leaves the content alone. A
+    whole update is masked on its own, so a secret begun in one and ended in a later chunk is not
+    caught.
+    A terminal's output is base64 of bytes: it is decoded, in either alphabet, with or without
+    padding and with any white space, masked as bytes, and encoded again. Output that is not
+    base64 is replaced whole by `***`, since what cannot be read cannot be masked.
   - **Every match writes a `note`** naming the list entry's index, never its value, so masking can
     never hide something silently.
 - **R-SPT-15 (masking's limit).** `planned` Masking catches accidents. It does not stop an agent that
@@ -299,10 +308,13 @@ child sessions, is behind the configuration's `acp_v2`, off by default (R-SPT-25
   no history; a first `session/resume`, or an attach with no history, answers alone (ACP's resume
   does not replay). A connection is replayed once: a later session answer replays nothing. The
   pending requests the connection may answer are offered by the server itself (R-SPT-12), after
-  the answer. `?replay=skip` leaves the replay out. The launch's own client is never held.
+  the answer. `?replay=skip` leaves the history out: a v1 client gets no replay, and a v2 client the
+  current state alone, which ACP v2 owes it. The launch's own client is never held.
   **Under ACP v2** (`built`, SPT-11) a replay is what v2 says one holds: the history without past
   states, settings and notices, each entity emptied before its first chunk, then each session's
-  current values, its state last. A first `session/new` gets it after its answer. A
+  current values, its state last. The session's own `configOptions` and `availableCommands` are
+  not among them: the answer that opens the session carries them as they are now, and an older
+  update sent after it would replace them. A first `session/new` gets it after its answer. A
   `session/resume` with `replayFrom` `start` gets it before its answer, with `replay_complete` for
   the session and each child between the two parts; one without gets the current values alone,
   and the terminals and tool calls they name as background work. A client may resume again.
@@ -388,13 +400,14 @@ child sessions, is behind the configuration's `acp_v2`, off by default (R-SPT-25
 
 - **R-SPT-23 (drain).** `built` (SPT-9, SPT-7) `acp-spotter drain [--within <s>]`, a client of the operator
   socket, sends `_spotter/drain`: the server refuses new input, answers pending permission requests
-  `cancelled`, cancels the prompt in flight, drops waiting prompts, closes the agent's stdin, asks
-  the keeper to stop the agent, writes `spotter.end` within the bound (default 5 seconds), releases
-  its lock and exits. The bound is at most 60 seconds. It answers `{"seq": n}`, the journal's last
-  record, once `spotter.end` is written; a drain before any launch ends the journal at once, and no
-  launch is accepted once a drain has begun. A prompt the agent does not settle by the bound does
-  not hold it: the journal ends anyway, with the cancel recorded. Ending what is still running after
-  that is the embedding's (§11).
+  `cancelled`, cancels the prompt in flight (under ACP v2 all foreground work: a prompt counts from
+  its arrival until the session next reports a state after inserting it), drops waiting prompts,
+  closes the agent's stdin, asks the keeper to stop the agent, writes `spotter.end` within the bound
+  (default 5 seconds), releases its lock and exits. The bound is at most 60 seconds. It answers
+  `{"seq": n}`, the journal's last record, once `spotter.end` is written; a drain before any launch
+  ends the journal at once, and no launch is accepted once a drain has begun. A prompt the agent
+  does not settle by the bound does not hold it: the journal ends anyway, with the cancel recorded.
+  Ending what is still running after that is the embedding's (§11).
 - **R-SPT-24 (a session lives with its server).** `built` (SPT-3, SPT-9) A client leaving never stops the session;
   in the launcher mode, the session ends at `drain`, at the agent's exit, or when the server exits.
   The server is never restarted into a session: the agent's stdio closes with it, and a new server
@@ -422,7 +435,9 @@ child sessions, is behind the configuration's `acp_v2`, off by default (R-SPT-25
     refused `-32001`. A prompt still held when its author leaves is withdrawn with
     `$/cancel_request`. The echo of R-SPT-8 gives way to the agent's own user message, matched to
     its author by `messageId`. The launch's first prompt settles at the `idle` state that ends its
-    work, not at its answer.
+    work, not at its answer; one refused `-32800`, cancelled before it was inserted, ends as
+    `cancelled` (R-SPT-6). A client may withdraw a request that waits for the launch with
+    `$/cancel_request`; it is answered `-32800`.
   - **What is not interpreted.** Updates and states ACP v2 leaves to implementations (`_`-prefixed)
     or that the server does not know pass through unchanged; an unknown state is not `idle`.
     A `_`-prefixed method is still routed only if the configuration lists it (R-SPT-12).

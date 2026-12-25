@@ -1432,6 +1432,13 @@ impl MuxCore {
         }
     }
 
+    /// The session ends: release the stream text that is still held (SPEC R-SPT-14).
+    fn finish_masking(&mut self, ext: &mut dyn MuxExtension) {
+        for frame in self.masker.finish() {
+            self.dispatch_agent_frame(ext, frame, 0);
+        }
+    }
+
     /// Logs a refused agent line by its length and the reason only: its content may hold a
     /// secret, and masking (SPEC R-SPT-14) is not built yet. The journal will record it as a
     /// masked `note` (SPT-6).
@@ -2086,6 +2093,7 @@ async fn run_mux(
             && (!mux.core.working() || Instant::now() >= *deadline)
         {
             let (_, ack) = drain.take().expect("checked above");
+            mux.core.finish_masking(&mut *mux.ext);
             finish_drain(&mut mux.core);
             let _ = drain_agent_outbox(&mut mux.core, &mut agent).await;
             let _ = ack.send(mux.core.journal_seq());
@@ -2223,6 +2231,7 @@ async fn run_mux(
                     }
                     MuxMsg::AgentDied => {
                         tracing::warn!(mux = %mux.core.mux_id, "agent subprocess exited");
+                        mux.core.finish_masking(&mut *mux.ext);
                         mux.core.journal(kind::AGENT_EOF, None, None, json!({}), true);
                         mux.core.journal_end("the agent closed its stdio");
                         mux.core.close_all_subscribers(WS_CLOSE_AGENT_DEAD, "agent subprocess exited");

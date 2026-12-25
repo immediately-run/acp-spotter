@@ -9,7 +9,9 @@
 use serde_json::{Value, json};
 
 pub const VERSION: u64 = 2;
-/// ACP v2's error codes the server answers with itself.
+/// ACP v2's error codes the server answers with or reads itself.
+/// A request cancelled before it was done; for a prompt, before it was inserted.
+pub const ERR_CANCELLED: i64 = -32800;
 pub const ERR_INVALID_REQUEST: i64 = -32600;
 pub const ERR_UNKNOWN_SESSION: i64 = -32002;
 pub const ERR_UNSUPPORTED_VERSION: i64 = -32022;
