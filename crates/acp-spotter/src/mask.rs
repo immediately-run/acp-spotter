@@ -6,17 +6,24 @@
 //! bearer tokens by their configured prefixes; private-key blocks. A match becomes `***`.
 //!
 //! The chunk updates of one kind in one session form one text stream, masked as a stream so a
-//! secret split across chunks is still caught; every other string is masked whole.
+//! secret split across chunks is still caught; every other string is masked whole. Under ACP v2
+//! each entity's chunks form a stream of their own, a terminal's base64 output included
+//! ([SPT-11](../../../tickets/SPT-11.md)).
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use aho_corasick::{AhoCorasick, MatchKind};
 use base64::Engine;
-use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
+use base64::alphabet;
+use base64::engine::DecodePaddingMode;
+use base64::engine::general_purpose::{
+    GeneralPurpose, GeneralPurposeConfig, STANDARD, URL_SAFE, URL_SAFE_NO_PAD,
+};
 use regex::Regex;
 use serde_json::{Value, json};
 
+use crate::acp_v2::Entity;
 use crate::jsonrpc::{Incoming, IncomingNotification, JsonRpcVersion};
 
 pub const MASK: &str = "***";
@@ -272,10 +279,21 @@ struct Stream {
     message_id: Option<String>,
 }
 
+/// What one text stream is made of: the chunks of one kind in one session, and under ACP v2 of
+/// one entity (`entity` is empty under v1).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct StreamKey {
+    session: String,
+    kind: String,
+    entity: String,
+}
+
 /// The masking stage for one session: the list, and the open streams.
 pub struct Masker {
     list: std::sync::Arc<MaskList>,
-    streams: HashMap<(String, String), Stream>,
+    streams: HashMap<StreamKey, Stream>,
+    /// The session negotiated ACP v2, whose chunks of different entities may interleave.
+    v2: bool,
     /// Matches seen, for the journal's notes (SPT-6); logged meanwhile.
     pub matches: u64,
 }
@@ -290,8 +308,14 @@ impl Masker {
         Self {
             list,
             streams: HashMap::new(),
+            v2: false,
             matches: 0,
         }
+    }
+
+    /// The session negotiated ACP v2.
+    pub fn use_v2(&mut self) {
+        self.v2 = true;
     }
 
     /// Mask one message from the agent. Returns what goes on, in order: any held stream text
@@ -301,22 +325,29 @@ impl Masker {
         if self.list.is_empty() {
             return vec![frame];
         }
+        if self.v2 {
+            return self.process_v2(frame);
+        }
         let mut out = Vec::new();
         if let Some((session, kind, text, message_id)) = stream_chunk(&frame) {
             // A chunk of another kind in this session ends that session's other streams.
             out.extend(self.release_session(&session, Some(&kind)));
             // A chunk of another message ends this stream's held text, which leaves under its own
             // message's id.
-            let key = (session.clone(), kind.clone());
+            let key = StreamKey {
+                session,
+                kind,
+                entity: String::new(),
+            };
             if self
                 .streams
                 .get(&key)
                 .is_some_and(|s| s.message_id != message_id)
             {
-                out.extend(self.release(&session, &kind));
+                out.extend(self.release(&key));
             }
-            self.streams.entry(key).or_default().message_id = message_id;
-            let emitted = self.push(&session, &kind, &text);
+            self.streams.entry(key.clone()).or_default().message_id = message_id;
+            let emitted = self.push(&key, &text);
             if !emitted.is_empty() {
                 out.push(with_chunk_text(frame, &emitted));
             }
@@ -332,9 +363,73 @@ impl Masker {
         out
     }
 
+    /// `process` under ACP v2, where updates of different entities may interleave: each entity's
+    /// chunks are a stream of their own, which another entity's updates do not end, so a secret
+    /// split around them is still caught. Neither does an answer, which ACP v2 lets come in the
+    /// middle of anything. An entity's place in the timeline is its first update's, so a first
+    /// chunk that is held whole leaves at once, empty.
+    fn process_v2(&mut self, frame: Incoming) -> Vec<Incoming> {
+        if let Some((key, text)) = v2_stream_chunk(&frame) {
+            let first = !self.streams.contains_key(&key);
+            if first && self.streams.len() >= STREAMS_MAX {
+                // A stream is one entity's, and a session may have any number of them.
+                self.streams.retain(|_, s| !s.held.is_empty());
+            }
+            let emitted = self.push(&key, &text);
+            return if first || !emitted.is_empty() {
+                vec![self.v2_chunk(&key, &emitted)]
+            } else {
+                Vec::new()
+            };
+        }
+        let mut out = Vec::new();
+        match v2_effect(&frame) {
+            Effect::Appends(key) => out.extend(self.release(&key)),
+            Effect::Replaces(key) => {
+                self.streams.remove(&key);
+            }
+            Effect::Ends(session) => {
+                let ended = |key: &StreamKey| key.session == session && !v2_outlives_idle(key);
+                let keys: Vec<StreamKey> =
+                    self.streams.keys().filter(|k| ended(k)).cloned().collect();
+                for key in keys {
+                    out.extend(self.release(&key));
+                    self.streams.remove(&key);
+                }
+            }
+            Effect::None => {}
+        }
+        out.push(self.mask_frame(frame));
+        out
+    }
+
+    /// A chunk of an ACP v2 entity carrying `text`, masked already.
+    fn v2_chunk(&mut self, key: &StreamKey, text: &str) -> Incoming {
+        let entity = crate::acp_v2::ENTITIES
+            .iter()
+            .find(|e| e.chunk == key.kind)
+            .expect("a v2 stream is an entity's");
+        let id = if ID_FIELDS.contains(&entity.id) {
+            key.entity.clone()
+        } else {
+            // As the same id is masked everywhere else it appears.
+            self.list.mask_whole(&key.entity).0
+        };
+        let update = if entity.is_terminal() {
+            entity.chunk_of(&id, &encode_bytes(text))
+        } else {
+            entity.chunk_of(&id, text)
+        };
+        Incoming::Notification(IncomingNotification {
+            jsonrpc: JsonRpcVersion,
+            method: "session/update".into(),
+            params: Some(json!({"sessionId": key.session, "update": update})),
+        })
+    }
+
     /// Release every stream held longer than `RELEASE_AFTER` (call when `next_deadline` passes).
     pub fn release_due(&mut self, now: Instant) -> Vec<Incoming> {
-        let due: Vec<(String, String)> = self
+        let due: Vec<StreamKey> = self
             .streams
             .iter()
             .filter(|(_, s)| {
@@ -343,9 +438,17 @@ impl Masker {
             })
             .map(|(k, _)| k.clone())
             .collect();
-        due.into_iter()
-            .filter_map(|(session, kind)| self.release(&session, &kind))
-            .collect()
+        due.iter().filter_map(|key| self.release(key)).collect()
+    }
+
+    /// The session ends: release what ACP v2's streams hold. Under v1 the answer that ends the
+    /// turn has released it.
+    pub fn finish(&mut self) -> Vec<Incoming> {
+        if self.v2 {
+            self.release_all()
+        } else {
+            Vec::new()
+        }
     }
 
     /// When the next held stream is due for release.
@@ -368,7 +471,15 @@ impl Masker {
             }
             Incoming::Notification(mut n) => {
                 if let Some(p) = n.params.as_mut() {
+                    let output = if self.v2 {
+                        self.take_terminal_output(p, &mut count)
+                    } else {
+                        Vec::new()
+                    };
                     self.list.mask_value(p, &mut count);
+                    for (at, data) in output {
+                        *p.pointer_mut(at).expect("taken from there") = Value::String(data);
+                    }
                 }
                 Incoming::Notification(n)
             }
@@ -391,6 +502,37 @@ impl Masker {
         frame
     }
 
+    /// A terminal update's output, masked, taken out of its base64 so that the rest can be
+    /// masked as text: a secret in base64 would otherwise leave in it. Output that cannot be
+    /// read cannot be masked, so it is replaced whole: a client may read what the server cannot.
+    fn take_terminal_output(
+        &self,
+        params: &mut Value,
+        count: &mut usize,
+    ) -> Vec<(&'static str, String)> {
+        let is_terminal = params
+            .get("update")
+            .and_then(Entity::of)
+            .is_some_and(|(entity, _)| entity.is_terminal());
+        let mut taken = Vec::new();
+        for at in ["/update/data", "/update/output/data"] {
+            let Some(data) = params
+                .pointer_mut(at)
+                .filter(|d| is_terminal && d.is_string())
+            else {
+                continue;
+            };
+            let (masked, n) = match data.as_str().and_then(decode_bytes) {
+                Some(bytes) => self.list.mask_whole(&bytes),
+                None => (MASK.to_string(), 1),
+            };
+            *count += n;
+            *data = Value::Null;
+            taken.push((at, encode_bytes(&masked)));
+        }
+        taken
+    }
+
     fn note(&mut self, count: usize) {
         if count > 0 {
             self.matches += count as u64;
@@ -399,8 +541,7 @@ impl Masker {
     }
 
     /// Add `text` to a stream; return what may leave now, masked.
-    fn push(&mut self, session: &str, kind: &str, text: &str) -> String {
-        let key = (session.to_string(), kind.to_string());
+    fn push(&mut self, key: &StreamKey, text: &str) -> String {
         let stream = self.streams.entry(key.clone()).or_default();
         let mut buf = std::mem::take(&mut stream.held);
         buf.push_str(text);
@@ -417,7 +558,7 @@ impl Masker {
                     // Never closed: the whole held run goes.
                     let (head, _) = list.mask_whole(&buf[..line_start]);
                     let emitted = format!("{head}{MASK}");
-                    self.streams.get_mut(&key).expect("stream").since = None;
+                    self.streams.get_mut(key).expect("stream").since = None;
                     self.note(1);
                     return emitted;
                 }
@@ -434,7 +575,7 @@ impl Masker {
         let held = buf.split_off(cut);
         let (emitted, n) = list.mask_whole(&buf);
         self.note(n);
-        let stream = self.streams.get_mut(&key).expect("stream");
+        let stream = self.streams.get_mut(key).expect("stream");
         stream.since = if held.is_empty() {
             None
         } else {
@@ -445,10 +586,8 @@ impl Masker {
     }
 
     /// Release one stream's held text as a chunk of its own, masked whole.
-    fn release(&mut self, session: &str, kind: &str) -> Option<Incoming> {
-        let stream = self
-            .streams
-            .get_mut(&(session.to_string(), kind.to_string()))?;
+    fn release(&mut self, key: &StreamKey) -> Option<Incoming> {
+        let stream = self.streams.get_mut(key)?;
         stream.since = None;
         if stream.held.is_empty() {
             return None;
@@ -457,40 +596,164 @@ impl Masker {
         let message_id = stream.message_id.clone();
         let (text, n) = self.list.mask_whole(&held);
         self.note(n);
-        let mut update = json!({"sessionUpdate": kind, "content": {"type": "text", "text": text}});
+        if self.v2 {
+            return Some(self.v2_chunk(key, &text));
+        }
+        let mut update =
+            json!({"sessionUpdate": key.kind, "content": {"type": "text", "text": text}});
         if let Some(id) = message_id {
             update["messageId"] = json!(id);
         }
         Some(Incoming::Notification(IncomingNotification {
             jsonrpc: JsonRpcVersion,
             method: "session/update".into(),
-            params: Some(json!({"sessionId": session, "update": update})),
+            params: Some(json!({"sessionId": key.session, "update": update})),
         }))
     }
 
     fn release_all(&mut self) -> Vec<Incoming> {
-        let keys: Vec<(String, String)> = self.streams.keys().cloned().collect();
-        keys.into_iter()
-            .filter_map(|(session, kind)| self.release(&session, &kind))
-            .collect()
+        let keys: Vec<StreamKey> = self.streams.keys().cloned().collect();
+        keys.iter().filter_map(|key| self.release(key)).collect()
     }
 
     fn release_session(&mut self, session: &str, except: Option<&str>) -> Vec<Incoming> {
-        let kinds: Vec<String> = self
+        let keys: Vec<StreamKey> = self
             .streams
             .keys()
-            .filter(|(s, k)| s == session && Some(k.as_str()) != except)
-            .map(|(_, k)| k.clone())
+            .filter(|key| key.session == session && Some(key.kind.as_str()) != except)
+            .cloned()
             .collect();
-        kinds
-            .into_iter()
-            .filter_map(|k| self.release(session, &k))
-            .collect()
+        keys.iter().filter_map(|key| self.release(key)).collect()
     }
 }
 
 /// The most a chunk's `messageId` may be and still form a stream.
 const MESSAGE_ID_MAX: usize = 256;
+/// At this many streams, ACP v2's emptied ones are forgotten before another is added.
+const STREAMS_MAX: usize = 1024;
+
+/// The byte views of the literals that are not ASCII. A terminal's output is bytes, whose
+/// chunks may split a character, so it is masked with each byte read as one character
+/// (`decode_bytes`): a literal in it is found by the same reading of its own bytes.
+pub fn byte_views(literals: &[String]) -> Vec<String> {
+    literals
+        .iter()
+        .filter(|l| !l.is_ascii())
+        .map(|l| l.bytes().map(char::from).collect())
+        .collect()
+}
+
+/// Base64 as any client may read it: in either alphabet, with or without its padding.
+const LENIENT: GeneralPurpose = GeneralPurpose::new(
+    &alphabet::STANDARD,
+    GeneralPurposeConfig::new()
+        .with_decode_padding_mode(DecodePaddingMode::Indifferent)
+        .with_decode_allow_trailing_bits(true),
+);
+
+/// Base64 to its bytes, each as the character of that number; `None` if it is not base64.
+fn decode_bytes(data: &str) -> Option<String> {
+    let data: Vec<u8> = data
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .map(|b| match b {
+            b'-' => b'+',
+            b'_' => b'/',
+            b => b,
+        })
+        .collect();
+    let bytes = LENIENT.decode(data).ok()?;
+    Some(bytes.into_iter().map(char::from).collect())
+}
+
+/// `decode_bytes` undone. Masking adds only `***`, so every character is still one byte.
+fn encode_bytes(text: &str) -> String {
+    let bytes: Vec<u8> = text
+        .chars()
+        .map(|c| u8::try_from(c).expect("one byte a character"))
+        .collect();
+    STANDARD.encode(bytes)
+}
+
+/// The ACP v2 entity a `session/update` creates or changes, as its stream's key.
+fn v2_entity(frame: &Incoming) -> Option<StreamKey> {
+    let Incoming::Notification(n) = frame else {
+        return None;
+    };
+    if n.method != "session/update" {
+        return None;
+    }
+    let params = n.params.as_ref()?;
+    let (entity, id) = Entity::of(params.get("update")?)?;
+    Some(StreamKey {
+        session: params.get("sessionId")?.as_str()?.to_string(),
+        kind: entity.chunk.to_string(),
+        entity: id.to_string(),
+    })
+}
+
+/// What an ACP v2 message that is no text chunk does to the held text.
+enum Effect {
+    /// It adds something else to this entity, so the text before it leaves first.
+    Appends(StreamKey),
+    /// It replaces all the entity's chunks added up to, the held text included.
+    Replaces(StreamKey),
+    /// The session's foreground work has ended, and with it the messages it wrote.
+    Ends(String),
+    None,
+}
+
+fn v2_effect(frame: &Incoming) -> Effect {
+    let update = match frame {
+        Incoming::Notification(n) if n.method == "session/update" => {
+            n.params.as_ref().map_or(&Value::Null, |p| &p["update"])
+        }
+        _ => return Effect::None,
+    };
+    if let (Some(key), Some((entity, _))) = (v2_entity(frame), Entity::of(update)) {
+        return if update["sessionUpdate"] == entity.chunk {
+            Effect::Appends(key)
+        } else if update.get(entity.content).is_some() {
+            Effect::Replaces(key)
+        } else {
+            Effect::None
+        };
+    }
+    let idle = update["sessionUpdate"] == "state_update" && update["state"] == "idle";
+    match session_of(frame).filter(|_| idle) {
+        Some(session) => Effect::Ends(session),
+        None => Effect::None,
+    }
+}
+
+/// Whether a stream may go on in the background while its session is idle.
+fn v2_outlives_idle(key: &StreamKey) -> bool {
+    matches!(
+        key.kind.as_str(),
+        "tool_call_content_chunk" | "terminal_output_chunk"
+    )
+}
+
+/// The stream and the text of an ACP v2 chunk that carries nothing but text; any other is
+/// masked whole.
+fn v2_stream_chunk(frame: &Incoming) -> Option<(StreamKey, String)> {
+    let key = v2_entity(frame)?;
+    let Incoming::Notification(n) = frame else {
+        return None;
+    };
+    let update = n.params.as_ref()?.get("update")?;
+    let (entity, id) = Entity::of(update)?;
+    let text = update.pointer(entity.text_path())?.as_str()?;
+    if id.len() > MESSAGE_ID_MAX || *update != entity.chunk_of(id, text) {
+        return None;
+    }
+    let text = if entity.is_terminal() {
+        decode_bytes(text)?
+    } else {
+        text.to_string()
+    };
+    Some((key, text))
+}
 
 /// `(session, kind, text, message id)` for a text chunk update that forms a stream.
 fn stream_chunk(frame: &Incoming) -> Option<(String, String, String, Option<String>)> {
@@ -755,6 +1018,255 @@ mod tests {
         for case in fixture["cases"].as_array().unwrap() {
             let (got, _) = list.mask_whole(case["in"].as_str().unwrap());
             assert_eq!(got, case["out"].as_str().unwrap(), "{}", case["in"]);
+        }
+    }
+
+    fn v2_frame(update: Value) -> Incoming {
+        Incoming::from_value(crate::acp_v2::session_update("s1", update)).unwrap()
+    }
+
+    fn v2_updates(frames: Vec<Incoming>) -> Vec<Value> {
+        frames
+            .iter()
+            .map(|f| serde_json::from_slice::<Value>(&f.to_vec().unwrap()).unwrap())
+            .map(|v| v["params"]["update"].clone())
+            .collect()
+    }
+
+    fn v2_masker(literals: &[String]) -> Masker {
+        let mut all = literals.to_vec();
+        all.extend(byte_views(literals));
+        let mut m = Masker::new(Arc::new(MaskList::new(&all, &[])));
+        m.use_v2();
+        m
+    }
+
+    /// SPT-11: under ACP v2 two entities' chunks interleave, and neither ends the other's
+    /// stream; each keeps its place by a first chunk that leaves at once.
+    #[test]
+    fn a_secret_split_around_another_entitys_chunks_is_masked_under_v2() {
+        let mut m = v2_masker(&[SECRET.to_string()]);
+        let message = |id: &str, text: &str| {
+            v2_frame(
+                json!({"sessionUpdate": "agent_message_chunk", "messageId": id,
+                "content": {"type": "text", "text": text}}),
+            )
+        };
+        let tool = |text: &str| {
+            v2_frame(
+                json!({"sessionUpdate": "tool_call_content_chunk", "toolCallId": "t",
+                "content": {"type": "content", "content": {"type": "text", "text": text}}}),
+            )
+        };
+        let first = v2_updates(m.process(message("m1", &SECRET[..9])));
+        assert_eq!(first[0]["content"]["text"], "", "{first:?}");
+        let mut out = first;
+        for frame in [
+            tool(&SECRET[..5]),
+            message("m2", "other"),
+            tool(&SECRET[5..]),
+            message("m1", &SECRET[9..]),
+            v2_frame(json!({"sessionUpdate": "state_update", "state": "idle"})),
+        ] {
+            out.extend(v2_updates(m.process(frame)));
+        }
+        // Idle is the messages' end, but a tool call may go on in the background: it waits.
+        assert_eq!(out.last().unwrap()["sessionUpdate"], "state_update");
+        assert_eq!(m.streams.len(), 1, "the messages' streams are forgotten");
+        out.extend(v2_updates(m.release_due(Instant::now() + RELEASE_AFTER)));
+        let text = |field: &str, id: &str, at: &str| -> String {
+            out.iter()
+                .filter(|u| u[field] == id)
+                .filter_map(|u| u.pointer(at).and_then(Value::as_str))
+                .collect()
+        };
+        assert_eq!(text("messageId", "m1", "/content/text"), MASK);
+        assert_eq!(text("messageId", "m2", "/content/text"), "other");
+        assert_eq!(text("toolCallId", "t", "/content/content/text"), MASK);
+    }
+
+    /// SPT-11: what may come in the middle of a stream under ACP v2 does not end it: an answer to
+    /// any request, an update of the same entity that leaves its content alone, another kind of
+    /// update, a request, and for background work its session's idle state.
+    #[test]
+    fn nothing_in_the_middle_of_a_v2_stream_lets_a_split_secret_through() {
+        let message = |text: &str| {
+            json!({"sessionUpdate": "agent_message_chunk", "messageId": "m",
+                "content": {"type": "text", "text": text}})
+        };
+        let tool = |text: &str| {
+            json!({"sessionUpdate": "tool_call_content_chunk", "toolCallId": "t",
+                "content": {"type": "content", "content": {"type": "text", "text": text}}})
+        };
+        let terminal = |text: &str| {
+            json!({"sessionUpdate": "terminal_output_chunk", "terminalId": "x",
+                "data": STANDARD.encode(text)})
+        };
+        let frame = |v: Value| Incoming::from_value(v).unwrap();
+        let answer = frame(json!({"jsonrpc": "2.0", "id": 5, "result": {"messageId": "u"}}));
+        let request = frame(
+            json!({"jsonrpc": "2.0", "id": 9, "method": "session/request_permission",
+                "params": {"sessionId": "s", "options": []}}),
+        );
+        let usage = v2_frame(json!({"sessionUpdate": "usage_update", "used": 1}));
+        let running = v2_frame(json!({"sessionUpdate": "state_update", "state": "running"}));
+        let idle = v2_frame(json!({"sessionUpdate": "state_update", "state": "idle"}));
+        let status = v2_frame(
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "t",
+            "status": "in_progress"}),
+        );
+        let exit = v2_frame(
+            json!({"sessionUpdate": "terminal_update", "terminalId": "x",
+            "exitStatus": {"exitCode": 0}}),
+        );
+        let (head, tail) = SECRET.split_at(9);
+        for (chunk, between) in [
+            (&message as &dyn Fn(&str) -> Value, answer.clone()),
+            (&message, request),
+            (&message, usage.clone()),
+            (&message, running),
+            (&tool, status),
+            (&tool, idle.clone()),
+            (&terminal, exit),
+            (&terminal, idle),
+            (&terminal, answer),
+        ] {
+            let mut m = v2_masker(&[SECRET.to_string()]);
+            let mut out = m.process(v2_frame(chunk(head)));
+            let passed = m.process(between.clone());
+            assert_eq!(passed.len(), 1, "it passes on its own: {between:?}");
+            out.extend(m.process(v2_frame(chunk(tail))));
+            // What is still held at the end of the session leaves with it.
+            out.extend(m.finish());
+            let text: String = v2_updates(out)
+                .iter()
+                .map(|u| match u["data"].as_str() {
+                    Some(data) => String::from_utf8(STANDARD.decode(data).unwrap()).unwrap(),
+                    None => ["/content/text", "/content/content/text"]
+                        .iter()
+                        .find_map(|at| u.pointer(at).and_then(Value::as_str))
+                        .unwrap()
+                        .to_string(),
+                })
+                .collect();
+            assert_eq!(text, MASK, "{between:?}");
+        }
+    }
+
+    /// SPT-11: a whole update replaces what the chunks added up to, so the text still held of
+    /// them is dropped; a chunk that is not text comes after the text before it.
+    #[test]
+    fn a_whole_v2_update_replaces_held_text_and_another_chunk_follows_it() {
+        let chunk = |content: Value| {
+            v2_frame(
+                json!({"sessionUpdate": "agent_message_chunk", "messageId": "m",
+                "content": content}),
+            )
+        };
+        let mut m = v2_masker(&[SECRET.to_string()]);
+        m.process(chunk(json!({"type": "text", "text": &SECRET[..9]})));
+        let whole = json!({"sessionUpdate": "agent_message", "messageId": "m",
+            "content": [{"type": "text", "text": SECRET}]});
+        let out = v2_updates(m.process(v2_frame(whole)));
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0]["content"][0]["text"], MASK);
+        assert!(m.finish().is_empty());
+
+        m.process(chunk(json!({"type": "text", "text": "look: "})));
+        let image = chunk(json!({"type": "image", "data": "aGk=", "mimeType": "image/png"}));
+        let out = v2_updates(m.process(image));
+        assert_eq!(out[0]["content"]["text"], "look: ");
+        assert_eq!(out[1]["content"]["type"], "image");
+    }
+
+    /// SPEC R-SPT-29: entities that send nothing worth holding are not kept without end.
+    #[test]
+    fn emptied_v2_streams_are_bounded() {
+        let mut m = v2_masker(&[SECRET.to_string()]);
+        for n in 0..3 * STREAMS_MAX {
+            m.process(v2_frame(json!({"sessionUpdate": "agent_message_chunk",
+                "messageId": n.to_string(), "content": {"type": "text", "text": ""}})));
+        }
+        assert!(m.streams.len() <= STREAMS_MAX);
+    }
+
+    /// SPT-11: a terminal's bytes are masked inside their base64, a literal that is not ASCII
+    /// and chunks that split its characters included; bytes that are no text are kept.
+    #[test]
+    fn a_terminals_base64_is_masked_as_the_bytes_it_is() {
+        let secret = "pässwörd-0001";
+        let mut m = v2_masker(&[secret.to_string()]);
+        let mut bytes = vec![0xff, b' '];
+        bytes.extend(secret.as_bytes());
+        bytes.extend([b' ', 0xfe]);
+        let mut got = Vec::new();
+        let chunks = bytes.chunks(1).map(|b| {
+            json!({"sessionUpdate": "terminal_output_chunk", "terminalId": "t",
+                "data": STANDARD.encode(b)})
+        });
+        let end = json!({"sessionUpdate": "terminal_update", "terminalId": "t",
+            "exitStatus": {"exitCode": 0}});
+        let mut out: Vec<Incoming> = chunks
+            .chain([end])
+            .flat_map(|update| m.process(v2_frame(update)))
+            .collect();
+        out.extend(m.release_due(Instant::now() + RELEASE_AFTER));
+        for u in v2_updates(out) {
+            if let Some(data) = u["data"].as_str() {
+                got.extend(STANDARD.decode(data).unwrap());
+            }
+        }
+        assert_eq!(got, b"\xff *** \xfe");
+
+        let snapshot = json!({"sessionUpdate": "terminal_update", "terminalId": "t",
+            "command": format!("echo {secret}"), "output": {"data": STANDARD.encode(&bytes)}});
+        let out = v2_updates(m.process(v2_frame(snapshot)));
+        let data = out[0]["output"]["data"].as_str().unwrap();
+        assert_eq!(STANDARD.decode(data).unwrap(), b"\xff *** \xfe");
+        assert_eq!(out[0]["command"], "echo ***");
+    }
+
+    /// SPT-11: a client may read base64 that a strict decoder refuses, so the masker reads it
+    /// too; what it cannot read it does not pass on.
+    #[test]
+    fn terminal_output_in_loose_base64_is_masked_and_in_none_is_replaced() {
+        // The `>` and `?` give the two alphabets something to differ in.
+        let text = format!("x TOKEN={SECRET} >>>???");
+        let padded = STANDARD.encode(&text);
+        assert!(padded.ends_with('=') && padded.contains(['+', '/']));
+        let bare = padded.trim_end_matches('=').to_string();
+        let (head, tail) = padded.split_at(10);
+        let masked = "x TOKEN=*** >>>???";
+        for (data, want) in [
+            (padded.clone(), masked),
+            (bare.clone(), masked),
+            (URL_SAFE.encode(&text), masked),
+            (URL_SAFE_NO_PAD.encode(&text), masked),
+            (format!("{padded}\n"), masked),
+            (format!("{head}\r\n {tail}"), masked),
+            (format!("{padded}{padded}"), MASK),
+            (format!("{bare}*"), MASK),
+            (text.clone(), MASK),
+        ] {
+            let read = |v: &Value| {
+                String::from_utf8(STANDARD.decode(v.as_str().unwrap()).unwrap()).unwrap()
+            };
+            let mut m = v2_masker(&[SECRET.to_string()]);
+            let chunk = json!({"sessionUpdate": "terminal_output_chunk", "terminalId": "t",
+                "data": data});
+            let mut out = m.process(v2_frame(chunk));
+            out.extend(m.finish());
+            let got: String = v2_updates(out).iter().map(|u| read(&u["data"])).collect();
+            assert_eq!(got, want, "a chunk of {data:?}");
+
+            // Neither field hides the other.
+            let before = m.matches;
+            let whole = json!({"sessionUpdate": "terminal_update", "terminalId": "t",
+                "data": data, "output": {"data": data}});
+            let out = v2_updates(m.process(v2_frame(whole)));
+            assert_eq!(read(&out[0]["data"]), want, "{data:?}");
+            assert_eq!(read(&out[0]["output"]["data"]), want, "{data:?}");
+            assert_eq!(m.matches - before, 2, "both are counted: {data:?}");
         }
     }
 }

@@ -447,6 +447,11 @@ whole table is SPEC.md R-SPT-32. In launcher mode the HTTP surface is exactly
 clients that attach before the launch are closed with 1013 (try again).
 Spotter's own messages are in [docs/protocol.md](../../docs/protocol.md).
 
+`acp_v2 = true` in the configuration lets a session use ACP v2, which is in
+Preview, when its agent chooses it (SPEC.md R-SPT-25, built by SPT-11). Every
+client of a v2 session must speak v2: Spotter translates nothing between
+versions. It is off by default.
+
 ## CLI
 
 ```sh

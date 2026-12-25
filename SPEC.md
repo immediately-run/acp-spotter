@@ -26,8 +26,8 @@ It promises, within the limits §12 states:
 Spotter is not an agent, not an ACP client UI, and not a sandbox. It does not make an agent safe
 to run; it makes a session safe to share, as far as §12 says.
 
-**Scope of 0.1** (the owner, 2026-12-01): one agent session per Spotter server, ACP v1. Delegated sessions
-(children) and ACP v2 come later (R-SPT-25, R-SPT-31).
+**Scope of 0.1** (the owner, 2026-12-01): one agent session per Spotter server, ACP v1. ACP v2, with its
+child sessions, is behind the configuration's `acp_v2`, off by default (R-SPT-25, R-SPT-31).
 
 ## 1. Terms
 
@@ -106,10 +106,11 @@ to run; it makes a session safe to share, as far as §12 says.
   1 for an error. `acp-spotter prompt` is **withdrawn from 0.1**: with one session and the first
   prompt carried by the launch, nothing in 0.1 needs it.
 - **R-SPT-30 (the server's own `initialize`).** `partly` (SPT-3: the server's own `initialize` and `session/new`, and the launch failing on either; answering clients' `initialize` with filtered capabilities waits for SPT-13) The server initializes the agent itself,
-  once, with `protocolVersion: 1` and `clientCapabilities` advertising nothing it does not route:
-  `fs` false, `terminal` false, no `elicitation`, no `subagents`. So the agent sends no update or
-  request those capabilities gate. If the agent requires authentication (`session/new` answered
-  `-32000`), the launch fails with a `note`: the embedding authenticates the agent before launch.
+  once, with `protocolVersion: 1` (2 where the configuration allows ACP v2, R-SPT-25) and
+  `clientCapabilities` advertising nothing it does not route: `fs` false, `terminal` false, no
+  `elicitation`, no `subagents`. So the agent sends no update or request those capabilities gate. If
+  the agent requires authentication (`session/new` answered `-32000`), the launch fails with a
+  `note`: the embedding authenticates the agent before launch.
   Toward clients, the server answers `initialize` itself with the agent's `agentCapabilities`,
   `loadSession` set true (the server answers `session/load` itself, §5) and every capability it
   does not route removed.
@@ -135,7 +136,10 @@ to run; it makes a session safe to share, as far as §12 says.
   depth, from everything clients and the agent send, and adds its own. Prompts reach the agent
   without their author. Under ACP v1 the server echoes each prompt, when it is sent to the agent,
   to the other clients as a `user_message_chunk` whose `_meta.spotter.author` names the author;
-  an agent's own `user_message_chunk` is forwarded unchanged. Every other input (cancel, mode and
+  an agent's own `user_message_chunk` is forwarded unchanged. Under ACP v2 there is no echo: the
+  agent reports the user's message itself, and the server names its author when the prompt is
+  answered, with a `user_message` update that carries the `messageId` and
+  `_meta.spotter.author` alone, to every client (`built`, SPT-11). Every other input (cancel, mode and
   configuration changes, permission answers) is announced to all clients as `_spotter/input`
   with its author. Display labels are the server's, from the join's `sub` and the connection
   number; a client's `peer_id`, `peer_name`, `role` and `clientId` are ignored.
@@ -191,7 +195,9 @@ to run; it makes a session safe to share, as far as §12 says.
     allows that joins while a request is pending is offered it after its first session answer
     (R-SPT-16), and until then does not count as attending. When the server forwards
     `session/cancel`, it answers every pending `session/request_permission` of the session
-    `cancelled` itself, as ACP v1 requires of a client.
+    `cancelled` itself, as ACP v1 requires of a client. Under ACP v2 the agent withdraws the
+    requests its cancelled work was waiting for with `$/cancel_request`, and the server then
+    answers each of those `cancelled` (`built`, SPT-11).
   - **A permission request with no eligible client connected** waits `permission_wait_s` **(owner)**
     (default 600), then gets the configured default answer (default: reject, the request's first
     `reject_once` option, else its first `reject_always`; a request offering no reject is answered
@@ -201,7 +207,8 @@ to run; it makes a session safe to share, as far as §12 says.
     forwarded `session/load` would replay the whole history to everyone. For the live session only
     (another id is answered `-32002`): `session/load` replays the session's updates to that client
     and answers with what `session/new` answered, its id aside; `session/resume` answers alone.
-    The history is the journal's (R-SPT-16); the spawn mode still forwards them.
+    The history is the journal's (R-SPT-16); the spawn mode still forwards them. ACP v2 has no
+    `session/load`; its `session/resume` replays when `replayFrom` asks for it (R-SPT-16).
   - acp-mux's proxy-local `session/attach` and `session/detach` (from the draft ACP proposal for
     multi-client attach, PR #533, not standard ACP) are kept as aliases of `_spotter/attach` and
     `_spotter/detach`; `after_message`, which acp-mux silently treated as `full`, is refused until
@@ -218,6 +225,7 @@ to run; it makes a session safe to share, as far as §12 says.
   | `session/prompt` | no | yes | yes | no, except the launch's first prompt (R-SPT-4) |
   | `session/cancel`, `$/cancel_request` (own requests only) | no | yes | yes | no |
   | `session/set_mode`, `session/set_config_option` | no | only values the configuration lists | yes | no |
+  | `tool_call/cancel`, `terminal/cancel` (ACP v2 only; SPT-11) | no | yes | yes | no |
   | a response to `session/request_permission` | no | yes, if offered to it and still pending | yes, if offered | no |
   | `authenticate`, `logout`, `session/close`, `session/delete`, `providers/*`, other methods | no | no | no | no |
   | `_spotter/expect_launch`, `_spotter/drain`, `_spotter/stop` (R-SPT-27) | no | no | yes | no |
@@ -233,7 +241,8 @@ to run; it makes a session safe to share, as far as §12 says.
   is withdrawn by its author with `$/cancel_request` (answered `-32800`). An author's waiting
   prompts are dropped when its connection closes, and all are dropped at `drain`. The echo
   (R-SPT-8) goes out when a prompt is sent to the agent, not when it arrives. An agent that
-  advertises its own queueing still gets one prompt at a time in 0.1.
+  advertises its own queueing still gets one prompt at a time in 0.1. Under ACP v2 the server
+  queues nothing (R-SPT-25).
 
 ## 6. Masking
 
@@ -261,6 +270,19 @@ to run; it makes a session safe to share, as far as §12 says.
     of a stream. A chunk of another `messageId` than the held text's releases that text first,
     under its own message's id (SPT-19: opencode names the message on every chunk). Launch values
     over 64 KiB are skipped, not refused: only the configuration can be refused.
+  - **Streams under ACP v2** (`built`, SPT-11): each message, thought, tool call and terminal is
+    its own stream, by its id, since v2 lets their chunks interleave. A stream's first chunk leaves
+    at once, with no text if its text is held, so an entity keeps its place. Held text is
+    released before a chunk of the same entity that is not plain text, after 250 ms, at the end of
+    the session, and, for a message or a thought, before its session's `idle` state (a tool call
+    or terminal may go on in the background). An update that replaces the entity's content drops
+    it. Nothing else releases it, since v2 lets anything come in the middle of a stream: not an
+    answer, a request, another entity's update, or an update that leaves the content alone. A
+    whole update is masked on its own, so a secret begun in one and ended in a later chunk is not
+    caught.
+    A terminal's output is base64 of bytes: it is decoded, in either alphabet, with or without
+    padding and with any white space, masked as bytes, and encoded again. Output that is not
+    base64 is replaced whole by `***`, since what cannot be read cannot be masked.
   - **Every match writes a `note`** naming the list entry's index, never its value, so masking can
     never hide something silently.
 - **R-SPT-15 (masking's limit).** `planned` Masking catches accidents. It does not stop an agent that
@@ -286,7 +308,16 @@ to run; it makes a session safe to share, as far as §12 says.
   no history; a first `session/resume`, or an attach with no history, answers alone (ACP's resume
   does not replay). A connection is replayed once: a later session answer replays nothing. The
   pending requests the connection may answer are offered by the server itself (R-SPT-12), after
-  the answer. `?replay=skip` leaves the replay out. The launch's own client is never held.
+  the answer. `?replay=skip` leaves the history out: a v1 client gets no replay, and a v2 client the
+  current state alone, which ACP v2 owes it. The launch's own client is never held.
+  **Under ACP v2** (`built`, SPT-11) a replay is what v2 says one holds: the history without past
+  states, settings and notices, each entity emptied before its first chunk, then each session's
+  current values, its state last. The session's own `configOptions` and `availableCommands` are
+  not among them: the answer that opens the session carries them as they are now, and an older
+  update sent after it would replace them. A first `session/new` gets it after its answer. A
+  `session/resume` with `replayFrom` `start` gets it before its answer, with `replay_complete` for
+  the session and each child between the two parts; one without gets the current values alone,
+  and the terminals and tool calls they name as background work. A client may resume again.
 - **R-SPT-17 (the record).** `built` (SPT-6, SPT-18; `queue` with SPT-7) One JSON object per line, at most 1 MiB:
   `{"v":1,"seq":n,"t":<RFC 3339>,"s":<session id or "-">,"k":<kind>,"by":<author or null>,"from":<origin>,"m":<message>,"h":<hex>}`
   (a reader takes the keys by name; the order on disk is not fixed). `seq` counts from 1 with no
@@ -304,7 +335,8 @@ to run; it makes a session safe to share, as far as §12 says.
   a message toward the agent and `acp.out` one from it. Kinds: `spotter.start` (versions, the
   configuration's digest, the nonce, the uids, whether the boundary holds), `spotter.end`,
   `launch`, `agent.stderr`, `agent.eof`, `agent.exit`, `acp.in`, `acp.out`, `conn.open`,
-  `conn.close`, `perm.resolved`, `queue`, `note`. `by` is `{"class": "operator"|"person"|"local",
+  `conn.close`, `perm.resolved`, `queue`, `note`, and under ACP v2 `prompt.inserted` (`by` the
+  prompt's author, `m` the `messageId` the agent gave it; SPT-11). `by` is `{"class": "operator"|"person"|"local",
   "sub": …, "conn": n, "pid": n}` on every input (`pid` for `local` only). A string leaf over 64 KiB
   is cut to its first and last 32 KiB around `…`, and the record gains `"cut": [{"path": <JSON
   pointer from "/m">, "len": <bytes>, "sha256": <hex of the whole leaf>}]`. While the record is still
@@ -368,13 +400,14 @@ to run; it makes a session safe to share, as far as §12 says.
 
 - **R-SPT-23 (drain).** `built` (SPT-9, SPT-7) `acp-spotter drain [--within <s>]`, a client of the operator
   socket, sends `_spotter/drain`: the server refuses new input, answers pending permission requests
-  `cancelled`, cancels the prompt in flight, drops waiting prompts, closes the agent's stdin, asks
-  the keeper to stop the agent, writes `spotter.end` within the bound (default 5 seconds), releases
-  its lock and exits. The bound is at most 60 seconds. It answers `{"seq": n}`, the journal's last
-  record, once `spotter.end` is written; a drain before any launch ends the journal at once, and no
-  launch is accepted once a drain has begun. A prompt the agent does not settle by the bound does
-  not hold it: the journal ends anyway, with the cancel recorded. Ending what is still running after
-  that is the embedding's (§11).
+  `cancelled`, cancels the prompt in flight (under ACP v2 all foreground work: a prompt counts from
+  its arrival until the session next reports a state after inserting it), drops waiting prompts,
+  closes the agent's stdin, asks the keeper to stop the agent, writes `spotter.end` within the bound
+  (default 5 seconds), releases its lock and exits. The bound is at most 60 seconds. It answers
+  `{"seq": n}`, the journal's last record, once `spotter.end` is written; a drain before any launch
+  ends the journal at once, and no launch is accepted once a drain has begun. A prompt the agent
+  does not settle by the bound does not hold it: the journal ends anyway, with the cancel recorded.
+  Ending what is still running after that is the embedding's (§11).
 - **R-SPT-24 (a session lives with its server).** `built` (SPT-3, SPT-9) A client leaving never stops the session;
   in the launcher mode, the session ends at `drain`, at the agent's exit, or when the server exits.
   The server is never restarted into a session: the agent's stdio closes with it, and a new server
@@ -384,18 +417,43 @@ to run; it makes a session safe to share, as far as §12 says.
 
 ## 10. ACP versions and scope
 
-- **R-SPT-25 (v1 in 0.1).** `partly` Spotter 0.1 speaks ACP v1 on both sides (`built` for routing,
-  as acp-mux). ACP v2 (in Preview since 2026-11-20) comes in a later release, and only for a
-  session whose agent and every client negotiate v2: the server never translates between
-  versions. Under v2, R-SPT-13's queue gives way to v2's own prompt lifecycle, in which an agent
-  inserts or holds every prompt and returns its `messageId`, and the echo of R-SPT-8 gives way to
-  the agent's own user message, matched to its author by `messageId`.
-- **R-SPT-31 (one session; children later).** `built` (SPT-3) (the owner, 2026-12-01) A server serves its configured mux
-  id and one launch. Delegated sessions (children) are left out of 0.1: ACP v1's subagent sessions,
-  stable since 2026-11-20 and opted into with `clientCapabilities.subagents`, are where they will
-  be specified, and ACP says a client may not prompt or load a child, which differs from the Baton
-  proposal's "a person may watch or steer a child". The server does not advertise `subagents`
-  (R-SPT-30), so an agent exposes no child.
+- **R-SPT-25 (v1, and v2 behind a flag).** `built` (v1 routing, as acp-mux; v2: SPT-11) Spotter
+  0.1 speaks ACP v1 on both sides. With `acp_v2 = true` in the configuration (default false,
+  launcher mode only) it also speaks ACP v2, which is in Preview since 2026-11-20. With the flag
+  off, Spotter is a v1 multiplexer exactly.
+  - **Negotiation.** With the flag on, the launch asks the agent for v2, in an `initialize` a
+    v1-only agent can read too. An agent that chooses v1 gets a v1 session, as with the flag off;
+    one that chooses any other version fails the launch. A client's requests wait until the launch
+    has opened the session, so no client can negotiate with the agent.
+  - **No mixing.** The server never translates between versions, so a session has one version, for
+    its agent and every client. In a v2 session a client that asks for v1 is answered `-32022`
+    with `{"requested": 1, "supported": [2]}`, and every request before a successful `initialize`
+    is answered `-32600`. A client of a v1 session that asks for v2 is answered v1.
+  - **The prompt lifecycle.** R-SPT-13's queue gives way to v2's own: every prompt goes to the agent
+    at once, which inserts or holds it and answers with its `messageId`; `idempotencyKey` is passed
+    on. At most 8 prompts per author and 32 per session may be unanswered; past that one is
+    refused `-32001`. A prompt still held when its author leaves is withdrawn with
+    `$/cancel_request`. The echo of R-SPT-8 gives way to the agent's own user message, matched to
+    its author by `messageId`. The launch's first prompt settles at the `idle` state that ends its
+    work, not at its answer; one refused `-32800`, cancelled before it was inserted, ends as
+    `cancelled` (R-SPT-6). A client may withdraw a request that waits for the launch with
+    `$/cancel_request`; it is answered `-32800`.
+  - **What is not interpreted.** Updates and states ACP v2 leaves to implementations (`_`-prefixed)
+    or that the server does not know pass through unchanged; an unknown state is not `idle`.
+    A `_`-prefixed method is still routed only if the configuration lists it (R-SPT-12).
+  - **What is left out.** `session/list`, `session/close` and the other methods R-SPT-32 refuses
+    stay refused.
+- **R-SPT-31 (one session; children under v2).** `built` (SPT-3; child sessions: SPT-11) (the owner, 2026-12-01) A
+  server serves its configured mux id and one launch. Under ACP v1 delegated sessions (children) are
+  left out: the server does not advertise `clientCapabilities.subagents` (R-SPT-30), so an agent
+  exposes no child. Under ACP v2 (R-SPT-25) the agent announces each child with
+  `subagent_update` on a session already known, and from then on the child's updates and
+  permission requests are routed, masked, journalled and replayed under the child's own session
+  id. A message for a session that was not announced is refused, with a `note`, and a request for
+  one is answered `-32002`. As ACP says, a client may not prompt or resume a child (`-32602`), which
+  differs from the Baton proposal's "a person may watch or steer a child"; it may answer the
+  child's permission requests, cancel its tool calls and terminals, and cancel the child itself
+  while the child offers it. At most 4096 children per session, each id at most 256 bytes.
 
 ## 11. Configuration, wire protocol, errors and bounds
 
@@ -403,8 +461,8 @@ to run; it makes a session safe to share, as far as §12 says.
   `spotter` and not writable by anyone else. It holds: `mode = "launcher"`, the mux id, the nonce,
   `issued_at`, the join public keys by `kid`, the operator uids, the agent uid, `boundary`, the
   runtime and journal directories, `view-only`, the masking list and patterns, the steerable modes
-  and configuration options, `permission_wait_s` and the default answer, the caps, and the allowed
-  `_`-extension notifications. The server refuses to start, before listening, when: the file's
+  and configuration options, `permission_wait_s` and the default answer, the caps, the allowed
+  `_`-extension notifications, and `acp_v2` (R-SPT-25; `built`, SPT-11). The server refuses to start, before listening, when: the file's
   ownership or mode is wrong (owner root or the server; at most mode 0640, since the masking list is
   secret); with `boundary = true`, the agent uid is 0, or equals an operator uid or `spotter`'s
   (without the boundary, one user may run the server and the agent, as when a person shares their
@@ -426,7 +484,8 @@ to run; it makes a session safe to share, as far as §12 says.
   `-33001` not permitted (§5), `-33002` busy or queue full, `-33003` invalid launch or hello,
   `-33004` not in scope for 0.1; `-32601` for a method not routed (`built` for agent requests,
   SPT-12); `-32800` for a withdrawn queued
-  prompt. WebSocket close codes: 4401 join refused or late, 4408 join expired, 4413 frame too
+  prompt; under ACP v2, its own `-32022` for a version the session does not have and `-32600` for a
+  request out of order (SPT-11). WebSocket close codes: 4401 join refused or late, 4408 join expired, 4413 frame too
   large, 4429 too many connections, 4503 server draining.
 - **R-SPT-29 (bounds).** `built` (SPT-14, SPT-16) Every queue and read is bounded: per client, at most 1024 frames
   or 16 MiB waiting to be sent, past which the client is closed (4429) and sent nothing more; a

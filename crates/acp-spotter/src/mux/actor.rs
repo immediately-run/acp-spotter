@@ -29,6 +29,8 @@ use crate::mask::{MaskList, Masker};
 use crate::replay_store::{ReplayStore, RoomReplayStore};
 use crate::subscriber::{OutMsg, Subscriber};
 
+mod v2;
+
 const MUX_QUEUE_CAPACITY: usize = 256;
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const FIRST_MUX_ID: u64 = 1;
@@ -198,6 +200,8 @@ const PLAIN_SETTLE_WAIT: Duration = Duration::from_secs(5);
 pub struct MuxOptions {
     /// A plain program instead of an ACP agent (SPEC R-SPT-21).
     pub plain: Option<PlainSpec>,
+    /// Whether the session speaks ACP v2 if its agent chooses it (SPEC R-SPT-25).
+    pub acp_v2: bool,
     /// Who is offered the agent's permission requests, and the default (SPEC R-SPT-12).
     pub permissions: PermissionPolicy,
     /// The journal (SPEC §7): every message in and out, recorded once, in launcher mode.
@@ -242,6 +246,8 @@ pub(crate) struct PendingRequest {
     original_id: Id,
     handshake: Option<HandshakeKind>,
     deliver_response: bool,
+    /// What the server reads of the answer, under ACP v2.
+    v2: Option<v2::Asked>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -278,6 +284,11 @@ pub struct MuxCore {
     queue: VecDeque<(String, IncomingRequest)>,
     permissions: PermissionPolicy,
     plain: Option<PlainState>,
+    acp_v2: bool,
+    /// The session negotiated ACP v2 ([SPT-11](../../../../tickets/SPT-11.md)).
+    v2: Option<v2::V2>,
+    /// Clients' requests held until the launch has opened the session, where v2 is allowed.
+    held: Vec<(String, IncomingRequest)>,
     /// Since when permission requests have been pending with no eligible client connected.
     unattended_since: Option<Instant>,
 }
@@ -333,6 +344,9 @@ impl MuxCore {
                 close_input: false,
                 half_ended_at: None,
             }),
+            acp_v2: options.acp_v2,
+            v2: None,
+            held: Vec::new(),
             unattended_since: None,
             agent_outbox: Vec::new(),
             self_tx,
@@ -433,7 +447,18 @@ impl MuxCore {
     /// `session/resume`. The replay goes up to the journal's last record now, and everything
     /// fanned out later follows it on the same channel, so each record reaches it once.
     fn release(&mut self, peer_id: &str, replay: bool) -> bool {
-        let marker = self.replay_marker();
+        let replay = replay
+            && self
+                .subscribers
+                .get(peer_id)
+                .is_some_and(|s| !s.suppress_legacy_replay);
+        let marker = match (&self.v2, replay) {
+            (None, true) => self.replay_marker(),
+            (None, false) => None,
+            // A v2 client is owed the current state even when it wants no history.
+            (Some(_), true) => self.v2_marker(crate::replay_v2::What::History),
+            (Some(_), false) => self.v2_marker(crate::replay_v2::What::Current),
+        };
         let Some(sub) = self.subscribers.get_mut(peer_id) else {
             return false;
         };
@@ -441,10 +466,7 @@ impl MuxCore {
             return false;
         }
         sub.awaiting_session = false;
-        if replay
-            && !sub.suppress_legacy_replay
-            && let Some(marker) = marker
-        {
+        if let Some(marker) = marker {
             let _ = sub.outbound.send(marker);
         }
         true
@@ -455,6 +477,8 @@ impl MuxCore {
         if self.subscribers.remove(peer_id).is_some() {
             // An author's waiting prompts go with its connection (SPEC R-SPT-13).
             self.queue.retain(|(author, _)| author != peer_id);
+            self.held.retain(|(author, _)| author != peer_id);
+            self.withdraw_prompts_of(peer_id);
             self.journal(kind::CONN_CLOSE, None, by.as_ref(), json!({}), true);
             tracing::info!(mux = %self.mux_id, %peer_id, "subscriber detached");
             ext.on_subscriber_detached(&mut MuxCtx::new(self), peer_id);
@@ -549,9 +573,12 @@ impl MuxCore {
             .get(peer_id)
             .and_then(|s| s.authority.clone());
         let governed = authority.is_some();
+        if governed && self.hold_until_open(peer_id, &frame) {
+            return;
+        }
         let (frame, bytes) = match authority {
             None => (frame, bytes),
-            Some(who) => match judge(&who, frame) {
+            Some(who) => match judge(&who, self.v2.is_some(), frame) {
                 Verdict::Pass(frame) => {
                     let bytes = frame
                         .to_vec()
@@ -569,6 +596,9 @@ impl MuxCore {
                 }
             },
         };
+        if governed && self.v2.is_some() && !self.gate_v2(peer_id, &frame) {
+            return;
+        }
         match frame {
             Incoming::Notification(notif) => {
                 self.handle_subscriber_notification(ext, peer_id, notif, bytes)
@@ -605,7 +635,8 @@ impl MuxCore {
                 if matches!(disposition, NotifyDisposition::Passthrough) {
                     self.send_to_agent(bytes, Some(peer_id));
                     // ACP v1 has the client answer its pending permission requests cancelled
-                    // when it cancels the turn; the server is that client (SPEC R-SPT-12).
+                    // when it cancels the turn; the server is that client (SPEC R-SPT-12). Under
+                    // v2 the agent says which requests belonged to the cancelled work.
                     if notif.method == "session/cancel" {
                         let session = notif
                             .params
@@ -615,6 +646,7 @@ impl MuxCore {
                         let of_session: Vec<Id> = self
                             .pending_permissions
                             .iter()
+                            .filter(|_| self.v2.is_none())
                             .filter(|(_, b)| {
                                 serde_json::from_slice::<Value>(b)
                                     .ok()
@@ -864,6 +896,7 @@ impl MuxCore {
         let original_id = std::mem::replace(&mut req.id, Id::Number(mux_id as i64));
         let handshake = handshake_kind(&req);
         let is_prompt = req.method == "session/prompt";
+        let asked = self.asked(peer_id, &req.method);
         ext.on_request_translating(&mut MuxCtx::new(self), peer_id, mux_id, &mut req);
         let bytes = Incoming::Request(req.clone())
             .to_vec()
@@ -881,18 +914,24 @@ impl MuxCore {
                 original_id,
                 handshake,
                 deliver_response: true,
+                v2: asked,
             },
         );
-        if is_prompt {
+        // Under ACP v2 an answered prompt is not a finished turn, and the agent reports the
+        // user's message itself (SPEC R-SPT-25).
+        let is_v1_prompt = is_prompt && self.v2.is_none();
+        if is_v1_prompt {
             self.prompt_in_flight = Some(mux_id);
         }
         self.send_to_agent(bytes, Some(peer_id));
-        if is_prompt {
+        if is_v1_prompt {
             self.echo_prompt(peer_id, req.params.as_ref());
         } else if matches!(
             req.method.as_str(),
             "session/set_mode" | "session/set_model" | "session/set_config_option"
-        ) {
+        ) || self.v2.is_some()
+            && matches!(req.method.as_str(), "tool_call/cancel" | "terminal/cancel")
+        {
             self.announce_input(peer_id, &req.method, json!({"params": req.params}));
         }
         ext.on_request_forwarded(&mut MuxCtx::new(self), peer_id, mux_id, &req);
@@ -903,6 +942,7 @@ impl MuxCore {
         self.journal.as_ref().map(|j| OutMsg::Replay {
             dir: j.dir(),
             upto: j.seq(),
+            v2: None,
         })
     }
 
@@ -1013,6 +1053,7 @@ impl MuxCore {
                         original_id: req.id.clone(),
                         handshake: None,
                         deliver_response: true,
+                        v2: None,
                     },
                 );
                 self.prompt_in_flight = Some(mux_id);
@@ -1220,6 +1261,9 @@ impl MuxCore {
     }
 
     fn dispatch_agent_frame(&mut self, ext: &mut dyn MuxExtension, frame: Incoming, len: usize) {
+        if self.v2.is_some() && !self.admit_v2(&frame, len) {
+            return;
+        }
         if self.journal.is_some() {
             let m = serde_json::to_value(match &frame {
                 Incoming::Request(r) => serde_json::to_value(r).unwrap_or(Value::Null),
@@ -1247,11 +1291,13 @@ impl MuxCore {
                         return;
                     };
                     // One session (SPEC R-SPT-31): an update naming another session is dropped,
-                    // never followed. acp-mux re-pointed its canonical session id here.
-                    if self
-                        .canonical_session_id
-                        .as_deref()
-                        .is_some_and(|canonical| canonical != session)
+                    // never followed. acp-mux re-pointed its canonical session id here. Under v2
+                    // `admit_v2` has let only the session's announced children through.
+                    if self.v2.is_none()
+                        && self
+                            .canonical_session_id
+                            .as_deref()
+                            .is_some_and(|canonical| canonical != session)
                     {
                         self.refuse_agent_line(len, "session/update for another session");
                         return;
@@ -1321,7 +1367,8 @@ impl MuxCore {
     /// prompt settles or the deadline passes.
     fn begin_drain(&mut self) {
         self.draining = true;
-        for (author, req) in std::mem::take(&mut self.queue) {
+        let waiting = std::mem::take(&mut self.queue);
+        for (author, req) in waiting.into_iter().chain(std::mem::take(&mut self.held)) {
             self.send_error_response(
                 &author,
                 req.id,
@@ -1344,7 +1391,9 @@ impl MuxCore {
                 plain.close_input = true;
                 (plain.spec.interrupt)();
             }
-        } else if self.prompt_in_flight.is_some()
+        // Under v2 an inserted prompt may not have reported its work yet, and a cancel with
+        // nothing to stop does no harm.
+        } else if (self.prompt_in_flight.is_some() || self.v2.is_some())
             && let Some(session) = self.canonical_session_id.clone()
         {
             let cancel = json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session}});
@@ -1379,6 +1428,13 @@ impl MuxCore {
     /// Release held stream text that is due (SPEC R-SPT-14).
     pub(crate) fn release_masked(&mut self, ext: &mut dyn MuxExtension) {
         for frame in self.masker.release_due(std::time::Instant::now()) {
+            self.dispatch_agent_frame(ext, frame, 0);
+        }
+    }
+
+    /// The session ends: release the stream text that is still held (SPEC R-SPT-14).
+    fn finish_masking(&mut self, ext: &mut dyn MuxExtension) {
+        for frame in self.masker.finish() {
             self.dispatch_agent_frame(ext, frame, 0);
         }
     }
@@ -1510,6 +1566,7 @@ impl MuxCore {
             tracing::debug!(mux = %self.mux_id, "agent cancel with invalid/null requestId; dropping");
             return;
         };
+        self.answer_withdrawn(&request_id);
         if let Some(state @ AgentReqState::InFlight) = self.agent_pending.get_mut(&request_id) {
             *state = AgentReqState::Consumed;
             self.pending_permissions
@@ -1566,9 +1623,15 @@ impl MuxCore {
                 self.send_to(&pending.peer_id, Bytes::from(bytes));
             }
         }
+        if let Some(asked) = pending.v2 {
+            self.answered(asked, resp.result.as_ref());
+        }
         // A session the agent answered is the asker's first session answer too (SPT-21).
         if answered_session && self.release(&pending.peer_id, true) {
             self.offer_pending(&pending.peer_id);
+        }
+        if answered_session {
+            self.take_held(ext);
         }
         self.send_next_prompt(ext);
     }
@@ -1581,7 +1644,9 @@ impl MuxCore {
     ) {
         match handshake {
             HandshakeKind::Initialize => {
-                self.initialize_cache = Some(result.cloned().unwrap_or(Value::Null));
+                let result = result.cloned().unwrap_or(Value::Null);
+                self.negotiate(&result);
+                self.initialize_cache = Some(result);
             }
             HandshakeKind::SessionNew => {
                 let result = result.cloned().unwrap_or(Value::Null);
@@ -1883,6 +1948,10 @@ impl MuxCore {
     }
 
     fn send_error_response(&self, peer_id: &str, id: Id, code: i64, message: &str) {
+        self.send_error(peer_id, id, code, message, None);
+    }
+
+    fn send_error(&self, peer_id: &str, id: Id, code: i64, message: &str, data: Option<Value>) {
         let resp = IncomingResponse {
             jsonrpc: JsonRpcVersion,
             id,
@@ -1890,7 +1959,7 @@ impl MuxCore {
             error: Some(JsonRpcError {
                 code,
                 message: message.to_string(),
-                data: None,
+                data,
             }),
         };
         if let Ok(bytes) = serde_json::to_vec(&resp) {
@@ -1934,6 +2003,7 @@ impl MuxCore {
                 original_id: Id::Number(mux_id as i64),
                 handshake: None,
                 deliver_response,
+                v2: None,
             },
         );
         self.prompt_in_flight = Some(mux_id);
@@ -2020,9 +2090,10 @@ async fn run_mux(
     loop {
         // A drain ends the session once its prompt has settled, or at its deadline.
         if let Some((deadline, _)) = &drain
-            && (mux.core.prompt_in_flight.is_none() || Instant::now() >= *deadline)
+            && (!mux.core.working() || Instant::now() >= *deadline)
         {
             let (_, ack) = drain.take().expect("checked above");
+            mux.core.finish_masking(&mut *mux.ext);
             finish_drain(&mut mux.core);
             let _ = drain_agent_outbox(&mut mux.core, &mut agent).await;
             let _ = ack.send(mux.core.journal_seq());
@@ -2160,6 +2231,7 @@ async fn run_mux(
                     }
                     MuxMsg::AgentDied => {
                         tracing::warn!(mux = %mux.core.mux_id, "agent subprocess exited");
+                        mux.core.finish_masking(&mut *mux.ext);
                         mux.core.journal(kind::AGENT_EOF, None, None, json!({}), true);
                         mux.core.journal_end("the agent closed its stdio");
                         mux.core.close_all_subscribers(WS_CLOSE_AGENT_DEAD, "agent subprocess exited");
@@ -2467,13 +2539,14 @@ fn session_id_of(m: &Value) -> Option<String> {
 mod tests {
     use super::*;
 
-    fn test_core() -> (MuxCore, Box<dyn MuxExtension>) {
+    pub(super) fn test_core() -> (MuxCore, Box<dyn MuxExtension>) {
         let (tx, _rx) = mpsc::channel(1);
         (
             MuxCore::new(
                 "mux1".to_string(),
                 MuxOptions {
                     plain: None,
+                    acp_v2: false,
                     permissions: PermissionPolicy::default(),
                     journal: None,
                     mask: Arc::new(MaskList::default()),
@@ -2489,7 +2562,7 @@ mod tests {
         )
     }
 
-    fn test_subscriber(peer_id: &str) -> (Subscriber, crate::subscriber::OutboundRx) {
+    pub(super) fn test_subscriber(peer_id: &str) -> (Subscriber, crate::subscriber::OutboundRx) {
         let (tx, rx) = crate::subscriber::outbound_channel();
         (
             Subscriber::new(peer_id.to_string(), None, None, false, tx),
@@ -2497,7 +2570,7 @@ mod tests {
         )
     }
 
-    fn recv_json(rx: &mut crate::subscriber::OutboundRx) -> Value {
+    pub(super) fn recv_json(rx: &mut crate::subscriber::OutboundRx) -> Value {
         let msg = rx.try_recv().expect("outbound frame");
         let OutMsg::Frame(bytes) = msg else {
             panic!("expected frame");
@@ -2518,6 +2591,7 @@ mod tests {
                 "mux1".to_string(),
                 MuxOptions {
                     plain: None,
+                    acp_v2: false,
                     permissions: PermissionPolicy::default(),
                     journal: None,
                     mask: Arc::new(MaskList::default()),

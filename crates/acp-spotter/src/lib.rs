@@ -1,3 +1,4 @@
+pub mod acp_v2;
 pub mod agent;
 pub mod agent_config;
 pub mod attach;
@@ -15,6 +16,7 @@ pub mod mask;
 pub mod mux;
 pub mod replay;
 pub mod replay_store;
+pub mod replay_v2;
 pub mod server;
 pub mod subscriber;
 pub mod wire;

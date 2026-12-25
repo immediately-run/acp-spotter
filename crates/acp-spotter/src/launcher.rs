@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::net::{UnixListener, UnixStream};
@@ -302,8 +303,8 @@ impl Launcher {
                             return;
                         }
                     }
-                    OutMsg::Replay { dir, upto } => {
-                        let Ok(mut journal) = crate::replay::Reader::new(&dir, upto) else {
+                    OutMsg::Replay { dir, upto, v2 } => {
+                        let Ok(mut journal) = crate::replay::Reader::new(&dir, upto, v2) else {
                             continue;
                         };
                         while let Ok(Some(frame)) = journal.next().await {
@@ -640,6 +641,12 @@ impl Launcher {
                 .cloned(),
         );
         literals.truncate(crate::config::MASK_LITERALS_MAX);
+        // A plain program speaks no ACP; an agent is asked for v2 only where it is allowed.
+        let acp_v2 = self.config.acp_v2 && plain.is_none();
+        if acp_v2 {
+            // ACP v2's terminal output is bytes ([SPT-11](../../../tickets/SPT-11.md)).
+            literals.extend(crate::mask::byte_views(&literals));
+        }
         let mask = Arc::new(MaskList::new(
             &literals,
             &self.config.masking.bearer_prefixes,
@@ -658,6 +665,7 @@ impl Launcher {
                     wait: Duration::from_secs(self.config.permission_wait_s),
                 },
                 plain: plain.clone(),
+                acp_v2,
             })
             .await
         {
@@ -690,6 +698,7 @@ impl Launcher {
             control,
             pending.cwd,
             pending.prompt,
+            acp_v2,
         ));
         Ok(())
     }
@@ -762,6 +771,7 @@ async fn run_launch_client(
     control: mpsc::UnboundedSender<String>,
     cwd: String,
     prompt: Option<Vec<Value>>,
+    acp_v2: bool,
 ) {
     // A launch that cannot open its session ends it: the launcher hears why, then its keeper is
     // told to stop the agent.
@@ -784,21 +794,35 @@ async fn run_launch_client(
         }
     };
 
-    let initialize = wire::request(
-        1,
-        "initialize",
-        json!({
-            "protocolVersion": 1,
-            "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false},
-            "clientInfo": {"name": "acp-spotter", "version": env!("CARGO_PKG_VERSION")},
-        }),
-    );
-    if !send(initialize).await {
+    let mut params = json!({
+        "protocolVersion": 1,
+        "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false},
+        "clientInfo": {"name": "acp-spotter", "version": env!("CARGO_PKG_VERSION")},
+    });
+    if acp_v2 {
+        // The newest version first, in its own shape; an agent that knows only v1 answers with
+        // it and reads the v1 members, which a v2 agent ignores (SPEC R-SPT-25).
+        params["protocolVersion"] = json!(crate::acp_v2::VERSION);
+        params["capabilities"] = json!({});
+        params["info"] = params["clientInfo"].clone();
+    }
+    if !send(wire::request(1, "initialize", params)).await {
         return fail("the session ended before initialize".into());
     }
-    if let Err(reason) = await_response(&mut out_rx, 1, None).await {
-        return fail(format!("initialize: {reason}"));
-    }
+    let v2 = match await_response(&mut out_rx, 1, None).await {
+        Err(reason) => return fail(format!("initialize: {reason}")),
+        Ok(_) if !acp_v2 => false,
+        Ok(answer) => match answer["protocolVersion"].as_u64() {
+            Some(1) => false,
+            Some(crate::acp_v2::VERSION) => true,
+            _ => {
+                return fail(format!(
+                    "initialize: the agent chose ACP version {}, not 1 or 2",
+                    answer["protocolVersion"]
+                ));
+            }
+        },
+    };
     if !send(wire::request(
         2,
         "session/new",
@@ -826,7 +850,12 @@ async fn run_launch_client(
         if !send(line).await {
             return fail("the session ended before the first prompt".into());
         }
-        match await_response(&mut out_rx, 3, Some(&control)).await {
+        let settled = if v2 {
+            await_v2_turn(&mut out_rx, 3, session_id, &control).await
+        } else {
+            await_response(&mut out_rx, 3, Some(&control)).await
+        };
+        match settled {
             Ok(result) => {
                 let stop = result
                     .get("stopReason")
@@ -896,6 +925,162 @@ async fn await_response(
         }
     }
     Err("the session ended".into())
+}
+
+/// Under ACP v2 a prompt's answer says only that it was inserted: wait for the end of the work it
+/// started, streaming the session's message text to `output` meanwhile. The result is shaped as
+/// v1's, `{"stopReason": …}`.
+async fn await_v2_turn(
+    out_rx: &mut crate::subscriber::OutboundRx,
+    id: u64,
+    session: String,
+    output: &mpsc::UnboundedSender<String>,
+) -> Result<Value, String> {
+    let mut turn = V2Turn::new(id, session);
+    while let Some(msg) = out_rx.recv().await {
+        let bytes = match msg {
+            OutMsg::Frame(bytes) => bytes,
+            OutMsg::Replay { .. } => continue,
+            OutMsg::Close { .. } => return Err("the session closed".into()),
+        };
+        let Ok(frame) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        if let Some(text) = turn.text_of(&frame).filter(|text| !text.is_empty()) {
+            let _ = output.send(wire::notification(wire::OUTPUT, json!({"text": text})));
+        }
+        if let Some(stop) = turn.end_of(&frame)? {
+            return Ok(json!({"stopReason": stop}));
+        }
+    }
+    Err("the session ended".into())
+}
+
+/// The first prompt under ACP v2, from its request to the end of the work it started. The
+/// answer, the inserted message and the session's states may arrive in any order, so an `idle`
+/// ends this prompt's work only if the prompt is known to have been inserted before it.
+struct V2Turn {
+    id: u64,
+    session: String,
+    inserted: bool,
+    /// Work has been reported since the last `idle`.
+    working: bool,
+    /// The last `idle`'s stop reason, until work is reported again: a repeated `idle` may carry
+    /// it, and ends nothing.
+    stopped: Option<String>,
+    /// User messages seen while the answer is awaited, and how the work of those that ended did.
+    seen: Vec<String>,
+    ended: std::collections::HashMap<String, String>,
+    /// How much text was printed of each message, and its hash: a later whole update may repeat
+    /// or extend it.
+    printed: std::collections::HashMap<String, (usize, Sha256)>,
+}
+
+impl V2Turn {
+    fn new(id: u64, session: String) -> Self {
+        Self {
+            id,
+            session,
+            inserted: false,
+            working: false,
+            stopped: None,
+            seen: Vec::new(),
+            ended: Default::default(),
+            printed: Default::default(),
+        }
+    }
+
+    /// The session's own update a frame carries: a child's messages are not the launch's output.
+    fn update<'a>(&self, frame: &'a Value) -> Option<&'a Value> {
+        (frame["method"] == "session/update" && frame["params"]["sessionId"] == *self.session)
+            .then(|| &frame["params"]["update"])
+    }
+
+    /// The text to print for a frame: a chunk's, or what a whole message adds to its chunks. A
+    /// message rewritten after it was printed cannot be taken back, and prints nothing more.
+    fn text_of(&mut self, frame: &Value) -> Option<String> {
+        let update = self.update(frame)?;
+        let message = update["messageId"].as_str()?;
+        let text = match update["sessionUpdate"].as_str()? {
+            "agent_message_chunk" => update["content"]["text"].as_str()?.to_string(),
+            "agent_message" => {
+                let whole: String = update["content"]
+                    .as_array()?
+                    .iter()
+                    .filter_map(|block| block["text"].as_str())
+                    .collect();
+                match self.printed.get(message) {
+                    None => whole,
+                    Some((len, hash)) => {
+                        let (before, added) = whole.split_at_checked(*len)?;
+                        if Sha256::digest(before) != hash.clone().finalize() {
+                            return None;
+                        }
+                        added.to_string()
+                    }
+                }
+            }
+            _ => return None,
+        };
+        let (len, hash) = self.printed.entry(message.to_string()).or_default();
+        *len += text.len();
+        hash.update(&text);
+        Some(text)
+    }
+
+    /// The stop reason, once a frame shows the prompt's work has ended.
+    fn end_of(&mut self, frame: &Value) -> Result<Option<String>, String> {
+        if frame["id"] == self.id && frame.get("method").is_none() {
+            if let Some(err) = frame.get("error") {
+                // Cancelled before it was inserted, which the session outlives, as v1's
+                // `cancelled` answer does.
+                if err["code"] == crate::acp_v2::ERR_CANCELLED {
+                    return Ok(Some("cancelled".into()));
+                }
+                return Err(err.to_string());
+            }
+            let message = frame["result"]["messageId"]
+                .as_str()
+                .ok_or("answered without a messageId")?;
+            self.inserted = true;
+            return Ok(self.ended.remove(message));
+        }
+        let Some(update) = self.update(frame) else {
+            return Ok(None);
+        };
+        match update["sessionUpdate"].as_str() {
+            Some("user_message" | "user_message_chunk") if !self.inserted => {
+                if let Some(message) = update["messageId"].as_str()
+                    && !self.seen.iter().any(|seen| seen == message)
+                {
+                    self.seen.push(message.to_string());
+                }
+            }
+            Some("state_update") if update["state"] == "idle" => {
+                let stop = update["stopReason"].as_str();
+                // An idle that neither follows work nor says why it stopped, or that says what
+                // the one before it said, is a snapshot.
+                let news = stop.is_some() && stop != self.stopped.as_deref();
+                if std::mem::take(&mut self.working) || news {
+                    // Without a reason nobody can say it went well: exit status 1 (R-SPT-6).
+                    self.stopped = stop.map(str::to_string);
+                    let stop = stop.unwrap_or("unknown").to_string();
+                    if self.inserted {
+                        return Ok(Some(stop));
+                    }
+                    for message in self.seen.drain(..) {
+                        self.ended.insert(message, stop.clone());
+                    }
+                }
+            }
+            Some("state_update") => {
+                self.working = true;
+                self.stopped = None;
+            }
+            _ => {}
+        }
+        Ok(None)
+    }
 }
 
 async fn write_control(mut write: OwnedWriteHalf, mut rx: mpsc::UnboundedReceiver<String>) {
@@ -1023,4 +1208,98 @@ fn random_hex(bytes: usize) -> Result<String> {
         .and_then(|mut f| f.read_exact(&mut buf))
         .context("read /dev/urandom")?;
     Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn update(session: &str, update: Value) -> Value {
+        crate::acp_v2::session_update(session, update)
+    }
+
+    fn state(state: &str, stop: Option<&str>) -> Value {
+        update(
+            "s",
+            json!({"sessionUpdate": "state_update", "state": state, "stopReason": stop}),
+        )
+    }
+
+    fn end(frames: &[Value]) -> Option<String> {
+        let mut turn = V2Turn::new(3, "s".into());
+        frames.iter().find_map(|f| turn.end_of(f).unwrap())
+    }
+
+    /// ACP v2 fixes no order between a prompt's answer, the inserted message and the states.
+    #[test]
+    fn a_v2_turn_ends_with_its_own_work_in_any_order() {
+        let answer = json!({"jsonrpc": "2.0", "id": 3, "result": {"messageId": "m"}});
+        let message = update(
+            "s",
+            json!({"sessionUpdate": "user_message", "messageId": "m"}),
+        );
+        let (run, done) = (state("running", None), state("idle", Some("end_turn")));
+        let refused = state("idle", Some("refusal"));
+        let ended = Some("end_turn".to_string());
+        for frames in [
+            [&answer, &message, &run, &done],
+            [&run, &answer, &message, &done],
+            [&run, &message, &done, &answer],
+            [&message, &run, &done, &answer],
+        ] {
+            assert_eq!(end(&frames.map(Clone::clone)), ended, "{frames:?}");
+        }
+        // Work that ended before the prompt was inserted was not this prompt's.
+        let held = [&run, &refused, &answer, &message, &run, &done];
+        assert_eq!(end(&held.map(Clone::clone)), ended);
+        // Nor does an idle that repeats the last one's reason end it.
+        let repeated = [&run, &refused, &answer, &refused];
+        assert_eq!(end(&repeated.map(Clone::clone)), None);
+        let repeated = [&run, &refused, &answer, &refused, &run, &refused];
+        assert_eq!(end(&repeated.map(Clone::clone)).as_deref(), Some("refusal"));
+        // A prompt cancelled before it was inserted ends as v1's does; another error fails.
+        let failed =
+            |code: i64| json!({"jsonrpc": "2.0", "id": 3, "error": {"code": code, "message": "x"}});
+        assert_eq!(end(&[failed(-32800)]).as_deref(), Some("cancelled"));
+        assert!(V2Turn::new(3, "s".into()).end_of(&failed(-32603)).is_err());
+        // An idle snapshot before the work starts, or a child's end, ends nothing.
+        let snapshot = state("idle", None);
+        let child = update(
+            "child",
+            json!({"sessionUpdate": "state_update", "state": "idle", "stopReason": "end_turn"}),
+        );
+        assert_eq!(end(&[answer.clone(), snapshot, child]), None);
+        // An unknown state is work; an end without a reason is not called a success.
+        let silent = end(&[answer, state("_x", None), state("idle", None)]).unwrap();
+        assert_eq!(wire::exit_status(&silent, None), 1);
+    }
+
+    #[test]
+    fn a_whole_v2_message_prints_only_what_its_chunks_did_not() {
+        let mut turn = V2Turn::new(3, "s".into());
+        let chunk = |text: &str| {
+            update(
+                "s",
+                json!({"sessionUpdate": "agent_message_chunk", "messageId": "m",
+                    "content": {"type": "text", "text": text}}),
+            )
+        };
+        let whole = |text: &str| {
+            update(
+                "s",
+                json!({"sessionUpdate": "agent_message", "messageId": "m",
+                    "content": [{"type": "text", "text": text}]}),
+            )
+        };
+        assert_eq!(turn.text_of(&chunk("Hel")).as_deref(), Some("Hel"));
+        assert_eq!(turn.text_of(&whole("Hello")).as_deref(), Some("lo"));
+        assert_eq!(turn.text_of(&whole("Goodbye")), None);
+        assert_eq!(turn.text_of(&whole("Hell")), None);
+        assert_eq!(
+            turn.text_of(&whole("Hellö")),
+            None,
+            "cut inside a character"
+        );
+        assert_eq!(turn.text_of(&whole("Hello you")).as_deref(), Some(" you"));
+    }
 }

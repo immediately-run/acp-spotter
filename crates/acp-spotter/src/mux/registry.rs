@@ -111,6 +111,8 @@ pub struct Launched {
     pub journal: Option<Journal>,
     pub permissions: crate::mux::PermissionPolicy,
     pub plain: Option<crate::mux::PlainSpec>,
+    /// Whether the session may negotiate ACP v2 (SPEC R-SPT-25).
+    pub acp_v2: bool,
 }
 
 impl MuxRegistry {
@@ -233,6 +235,7 @@ impl MuxRegistry {
             journal,
             permissions,
             plain,
+            acp_v2,
         } = launched;
         let Some(mux_id) = self.launcher_mux.clone() else {
             return Err(RegistryError::UnknownMux);
@@ -247,6 +250,7 @@ impl MuxRegistry {
             mux_id.clone(),
             MuxOptions {
                 plain,
+                acp_v2,
                 permissions,
                 journal,
                 mask,
@@ -334,6 +338,7 @@ impl MuxRegistry {
             mux_id.to_string(),
             MuxOptions {
                 plain: None,
+                acp_v2: false,
                 permissions: Default::default(),
                 journal: None,
                 mask: Arc::clone(&self.mask),

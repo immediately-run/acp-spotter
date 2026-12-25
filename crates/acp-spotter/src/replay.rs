@@ -70,16 +70,25 @@ pub struct Reader {
     upto: u64,
     ready: std::collections::VecDeque<Value>,
     done: bool,
+    dir: PathBuf,
+    /// An ACP v2 client's replay ([SPT-11](../../../tickets/SPT-11.md)).
+    v2: Option<crate::replay_v2::Replay>,
 }
 
 impl Reader {
-    pub fn new(dir: &Path, upto: u64) -> std::io::Result<Self> {
+    pub fn new(
+        dir: &Path,
+        upto: u64,
+        v2: Option<crate::replay_v2::Wanted>,
+    ) -> std::io::Result<Self> {
         Ok(Self {
             segments: segments(dir)?.into(),
             lines: None,
             upto,
             ready: Default::default(),
             done: false,
+            dir: dir.to_path_buf(),
+            v2: v2.map(crate::replay_v2::Replay::new),
         })
     }
 
@@ -91,7 +100,19 @@ impl Reader {
                 return Ok(Some(frame));
             }
             if self.done {
-                return Ok(None);
+                let Some(v2) = self.v2.as_mut() else {
+                    return Ok(None);
+                };
+                let (frames, again) = v2.finish();
+                self.ready.extend(frames);
+                if again {
+                    self.segments = segments(&self.dir)?.into();
+                    self.lines = None;
+                    self.done = false;
+                } else {
+                    self.v2 = None;
+                }
+                continue;
             }
             let Some(lines) = self.lines.as_mut() else {
                 let Some(seg) = self.segments.pop_front() else {
@@ -113,7 +134,10 @@ impl Reader {
                 self.done = true;
                 continue;
             }
-            self.ready.extend(frames_for(&record));
+            self.ready.extend(match self.v2.as_mut() {
+                Some(v2) => v2.frames(&record),
+                None => frames_for(&record),
+            });
         }
     }
 }

@@ -199,8 +199,49 @@ permission request. Pending permission requests then follow, to a client that ma
 | `session/resume`, or `session/attach` with no history | none: the answer alone, then live |
 
 A connection is replayed once; a later session request replays nothing. `?replay=skip` leaves the
-replay out. A stock ACP client (`initialize`, then `session/new`) therefore sees the history
-after it knows its session, never before.
+history out: a v1 client gets no replay, a v2 client the current state alone. A stock ACP client
+(`initialize`, then `session/new`) therefore sees the history after it knows its session, never
+before.
+
+## ACP v2
+
+SPEC R-SPT-25 and R-SPT-31; built by [SPT-11](../tickets/SPT-11.md). With `acp_v2 = true` in the
+launcher configuration (off by default) the launch asks its agent for ACP v2. An agent that
+answers 1 has a v1 session, and everything above holds. An agent that answers 2 has a v2 session,
+in which every client must speak v2: nothing is translated.
+
+| A client sends | It gets |
+|---|---|
+| anything, before the launch has opened the session | requests wait, at most 8 per client and 32 in all (`-32001` past that), and `$/cancel_request` withdraws one (`-32800`); others are dropped |
+| `initialize` for version 2 or later | the agent's own `initialize` answer; it may be repeated until another request is made (`-32600` after) |
+| `initialize` for version 1 | `-32022`, `data` `{"requested": 1, "supported": [2]}` |
+| another request before a successful `initialize` | `-32600` |
+| `session/new` | the session, with its current `configOptions` and `availableCommands`; then the history and the current values of everything else |
+| `session/resume` with `replayFrom` `{"type": "start"}` | the history, `replay_complete` for the session and each child, each session's current values, then the answer |
+| `session/resume` without `replayFrom` | each session's current values and the background work they name, then the answer |
+| `session/load`, `session/set_mode` | `-32601`: v2 has neither |
+| `session/prompt` | the agent's `{"messageId"}`, when it inserts the prompt; at most 8 unanswered per author and 32 per session (`-32001`) |
+| `tool_call/cancel`, `terminal/cancel` | the agent's answer; every client gets `_spotter/input` |
+| a request for a child session, but the two above | `-32602` |
+| a request for a session nobody announced | `-32002`, `data` `{"sessionId"}` |
+
+There is no `_spotter/queued` and no echo. The agent reports each user message itself; when it
+answers a prompt, every client gets the message's author:
+
+```json
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"…","update":{
+  "sessionUpdate":"user_message","messageId":"…","_meta":{"spotter":{"author":{…}}}}}}
+```
+
+It may come before the message itself: v2 applies updates to one `messageId` field by field. The
+journal records it as `prompt.inserted`, with the author as `by`.
+
+A `session/cancel` is passed to the agent, for the session or for a child that offers
+`capabilities.cancel`. The agent then withdraws the permission requests that work was waiting for
+with `$/cancel_request`; the server answers each `cancelled` and tells every client with
+`_spotter/request_resolved`. A request the agent does not withdraw stays pending. A `drain` ends
+the session once no prompt is unanswered, no inserted prompt has yet to start its work and the
+session is `idle`, or at its bound.
 
 ## Plain programs
 

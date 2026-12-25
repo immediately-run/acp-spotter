@@ -4,6 +4,7 @@ title: "SPT-11 — ACP v2 behind a flag: negotiation beside v1, the new prompt l
 status: available
 depends_on: [SPT-2, SPT-6, SPT-7]
 tags: [later]
+prs: [https://github.com/immediately-run/acp-spotter/pull/30]
 description: "Negotiate ACP v2 only when the configuration allows it, with v1 beside it: v2's prompt lifecycle (a prompt returns a message id; the agent signals readiness) in place of the v1 queue, and delegated sessions announced as v2 child sessions."
 ---
 

@@ -61,10 +61,11 @@ pub enum Verdict {
     Drop(&'static str),
 }
 
-/// The authority table (SPEC R-SPT-32).
-pub fn judge(who: &Authority, frame: Incoming) -> Verdict {
+/// The authority table (SPEC R-SPT-32); `v2` when the session negotiated ACP v2, which adds
+/// two cancels and a prompt's retry key ([SPT-11](../../../tickets/SPT-11.md)).
+pub fn judge(who: &Authority, v2: bool, frame: Incoming) -> Verdict {
     match frame {
-        Incoming::Request(req) => judge_request(who, req),
+        Incoming::Request(req) => judge_request(who, v2, req),
         Incoming::Notification(notif) => judge_notification(who, notif),
         Incoming::Response(resp) => {
             if who.steers() {
@@ -86,7 +87,7 @@ fn refuse(id: Id, code: i64, message: impl Into<String>) -> Verdict {
     }
 }
 
-fn judge_request(who: &Authority, req: IncomingRequest) -> Verdict {
+fn judge_request(who: &Authority, v2: bool, req: IncomingRequest) -> Verdict {
     if who.class == AuthorClass::Local {
         // A local process's one input is the launch's first prompt, which the server sends
         // itself (SPEC R-SPT-4).
@@ -112,7 +113,13 @@ fn judge_request(who: &Authority, req: IncomingRequest) -> Verdict {
             }))
         }
         // Answered by the server from its own state, never forwarded (SPEC R-SPT-12).
+        "session/resume" if v2 => rebuilt(&["sessionId", "replayFrom"]).into(),
         "session/load" | "session/resume" => rebuilt(&["sessionId"]).into(),
+        "session/prompt" if v2 && who.steers() => {
+            rebuilt(&["sessionId", "prompt", "idempotencyKey"]).into()
+        }
+        "tool_call/cancel" if v2 && who.steers() => rebuilt(&["sessionId", "toolCallId"]).into(),
+        "terminal/cancel" if v2 && who.steers() => rebuilt(&["sessionId", "terminalId"]).into(),
         "session/prompt" if who.steers() => rebuilt(&["sessionId", "prompt"]).into(),
         "session/set_mode" if who.steers() => {
             let mode = params.get("modeId").and_then(Value::as_str).unwrap_or("");
@@ -131,7 +138,13 @@ fn judge_request(who: &Authority, req: IncomingRequest) -> Verdict {
             if who.class == AuthorClass::Operator
                 || who.steer_config_options.iter().any(|o| o == option)
             {
-                rebuilt(&["sessionId", "configId", "value"]).into()
+                // ACP v2 names the value's type beside it.
+                let type_ = v2.then_some("type");
+                let keep: Vec<&str> = ["sessionId", "configId", "value"]
+                    .into_iter()
+                    .chain(type_)
+                    .collect();
+                rebuilt(&keep).into()
             } else {
                 refuse(
                     req.id,
@@ -226,7 +239,7 @@ mod tests {
     }
 
     fn passes(w: &Authority, v: Value) -> bool {
-        matches!(judge(w, frame(v)), Verdict::Pass(_))
+        matches!(judge(w, false, frame(v)), Verdict::Pass(_))
     }
 
     #[test]
@@ -327,6 +340,7 @@ mod tests {
         for method in ["session/load", "session/resume"] {
             let v = judge(
                 &steer,
+                false,
                 frame(
                     json!({"jsonrpc":"2.0","id":1,"method":method,"params":{"sessionId":"s","cwd":"/","mcpServers":[{"name":"x"}]}}),
                 ),
@@ -364,6 +378,7 @@ mod tests {
         let steer = who(AuthorClass::Person, Mode::Steer);
         let v = judge(
             &steer,
+            false,
             frame(
                 json!({"jsonrpc":"2.0","id":1,"method":"session/prompt","params":{
                 "sessionId":"s",
@@ -394,5 +409,32 @@ mod tests {
             &op,
             json!({"jsonrpc":"2.0","id":2,"method":"session/set_mode","params":{"sessionId":"s","modeId":"anything"}})
         ));
+    }
+
+    /// SPT-11: ACP v2's own cancels, retry key and replay cursor pass in a v2 session only, and
+    /// only from who may steer.
+    #[test]
+    fn v2_adds_its_methods_and_members_in_a_v2_session_only() {
+        let steer = who(AuthorClass::Person, Mode::Steer);
+        let view = who(AuthorClass::Person, Mode::View);
+        let cancel = json!({"jsonrpc":"2.0","id":1,"method":"tool_call/cancel","params":{"sessionId":"s","toolCallId":"t"}});
+        let passed = |w: &Authority, v2: bool, v: Value| match judge(w, v2, frame(v)) {
+            Verdict::Pass(Incoming::Request(req)) => req.params,
+            _ => None,
+        };
+        assert!(passed(&steer, true, cancel.clone()).is_some());
+        assert!(passed(&view, true, cancel.clone()).is_none());
+        assert!(passed(&steer, false, cancel).is_none());
+        let prompt = json!({"jsonrpc":"2.0","id":1,"method":"session/prompt","params":{"sessionId":"s","prompt":[],"idempotencyKey":"k"}});
+        assert_eq!(
+            passed(&steer, true, prompt.clone()).unwrap()["idempotencyKey"],
+            "k"
+        );
+        assert!(
+            passed(&steer, false, prompt)
+                .unwrap()
+                .get("idempotencyKey")
+                .is_none()
+        );
     }
 }
