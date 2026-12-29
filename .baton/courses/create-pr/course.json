@@ -57,6 +57,7 @@
         "fixed"
       ],
       "max_runs": 30,
+      "max_queue": 15,
       "autonomous": true,
       "label": "Run the deterministic tests"
     },
@@ -68,6 +69,7 @@
       ],
       "to": "reviewed",
       "max_runs": 3,
+      "max_queue": 8,
       "autonomous": true,
       "label": "Review round"
     },
@@ -79,6 +81,7 @@
       ],
       "to": "fixed",
       "max_runs": 30,
+      "max_queue": 8,
       "max_duration": 10800,
       "label": "Fix or answer the findings"
     },
@@ -87,6 +90,7 @@
         "reviewed"
       ],
       "to": "adjudicated",
+      "max_queue": 8,
       "autonomous": true,
       "label": "The owner answers the third round"
     },
@@ -96,6 +100,7 @@
         "adjudicated"
       ],
       "to": "merged",
+      "max_queue": 6,
       "autonomous": true,
       "label": "Merge and close the ticket"
     },
@@ -110,6 +115,7 @@
       "kind": "person",
       "asks": "owner",
       "max_runs": 3,
+      "max_queue": 6,
       "label": "A person confirms it was already delivered"
     }
   }
